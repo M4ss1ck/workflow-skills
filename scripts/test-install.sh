@@ -41,24 +41,28 @@ grep -q '^name: workflow-worker$' "$worker" \
   || { echo "FAIL  $worker is not the worker agent definition" >&2; exit 1; }
 
 # OpenCode commands are a separate registry from skills, so the opencode target
-# must materialize /orchestrate from the skill body with OpenCode frontmatter.
+# must materialize one command per skill from that skill's body, with OpenCode
+# frontmatter. Each command gets the same checks.
 orchestrate_cmd="$tmp_home/.config/opencode/commands/orchestrate.md"
-[ -f "$orchestrate_cmd" ] || { echo "FAIL  expected $orchestrate_cmd" >&2; exit 1; }
-grep -q '^description: .' "$orchestrate_cmd" \
-  || { echo "FAIL  $orchestrate_cmd has no description" >&2; exit 1; }
-# the generated frontmatter is YAML: one description line and two delimiters,
-# with the description kept as the quoted scalar the skill declares
-[ "$(sed -n '1p' "$orchestrate_cmd")" = "---" ] \
-  || { echo "FAIL  $orchestrate_cmd does not start with frontmatter" >&2; exit 1; }
-[ "$(sed -n '4p' "$orchestrate_cmd")" = "---" ] \
-  || { echo "FAIL  $orchestrate_cmd frontmatter is not three lines" >&2; exit 1; }
-sed -n '3p' "$orchestrate_cmd" | grep -q "^description: '.*'$" \
-  || { echo "FAIL  $orchestrate_cmd description is not a quoted scalar" >&2; exit 1; }
-[ "$(grep -c '^description:' "$orchestrate_cmd")" -eq 1 ] \
-  || { echo "FAIL  $orchestrate_cmd has more than one description" >&2; exit 1; }
-# a conditional real parse: the shell checks prove shape, not YAML semantics
-if python3 -c 'import yaml' >/dev/null 2>&1; then
-  python3 - "$orchestrate_cmd" <<'PY'
+compare_cmd="$tmp_home/.config/opencode/commands/compare.md"
+for name in orchestrate compare; do
+  cmd="$tmp_home/.config/opencode/commands/$name.md"
+  [ -f "$cmd" ] || { echo "FAIL  expected $cmd" >&2; exit 1; }
+  grep -q '^description: .' "$cmd" \
+    || { echo "FAIL  $cmd has no description" >&2; exit 1; }
+  # the generated frontmatter is YAML: one description line and two delimiters,
+  # with the description kept as the quoted scalar the skill declares
+  [ "$(sed -n '1p' "$cmd")" = "---" ] \
+    || { echo "FAIL  $cmd does not start with frontmatter" >&2; exit 1; }
+  [ "$(sed -n '4p' "$cmd")" = "---" ] \
+    || { echo "FAIL  $cmd frontmatter is not three lines" >&2; exit 1; }
+  sed -n '3p' "$cmd" | grep -q "^description: '.*'$" \
+    || { echo "FAIL  $cmd description is not a quoted scalar" >&2; exit 1; }
+  [ "$(grep -c '^description:' "$cmd")" -eq 1 ] \
+    || { echo "FAIL  $cmd has more than one description" >&2; exit 1; }
+  # a conditional real parse: the shell checks prove shape, not YAML semantics
+  if python3 -c 'import yaml' >/dev/null 2>&1; then
+    python3 - "$cmd" <<'PY'
 import sys, yaml
 text = open(sys.argv[1]).read()
 frontmatter = text.split("---", 2)[1]
@@ -66,43 +70,49 @@ data = yaml.safe_load(frontmatter)
 if set(data) != {"description"}:
     raise SystemExit(f"unexpected frontmatter keys: {sorted(data)}")
 PY
-fi
-# OpenCode expands $ and runs !`command` blocks in a command body. The body is
-# copied verbatim from the skill, so guard that it carries no expansion tokens.
-[ "$(grep -o '\$' "$orchestrate_cmd" | wc -l | tr -d ' ')" -eq 0 ] \
-  || { echo "FAIL  $orchestrate_cmd has an unexpected dollar expansion" >&2; exit 1; }
-if grep -q '^!' "$orchestrate_cmd"; then
-  echo "FAIL  $orchestrate_cmd has a shell block that OpenCode would execute" >&2
-  exit 1
-fi
-grep -q 'One packet = one committable unit' "$orchestrate_cmd" \
-  || { echo "FAIL  $orchestrate_cmd is missing the skill body" >&2; exit 1; }
-# the body is generated, not retyped: compare it to the skill's body exactly
-skill_body="$(awk 'NR==1 && $0=="---" { in_fm=1; next } in_fm && $0=="---" { in_fm=0; next } !in_fm' \
-  "$repo_root/skills/orchestrate/SKILL.md" | sed '/./,$!d')"
-command_body="$(awk 'NR==1 && $0=="---" { in_fm=1; next } in_fm && $0=="---" { in_fm=0; next } !in_fm' \
-  "$orchestrate_cmd" | sed '/./,$!d')"
-[ "$skill_body" = "$command_body" ] \
-  || { echo "FAIL  $orchestrate_cmd body drifted from skills/orchestrate/SKILL.md" >&2; exit 1; }
-if grep -q '^name: orchestrate$' "$orchestrate_cmd"; then
-  echo "FAIL  $orchestrate_cmd kept skill-only frontmatter" >&2
-  exit 1
-fi
+  fi
+  # OpenCode expands $ and runs !`command` blocks in a command body. The body is
+  # copied verbatim from the skill, so guard that it carries no expansion tokens.
+  [ "$(grep -o '\$' "$cmd" | wc -l | tr -d ' ')" -eq 0 ] \
+    || { echo "FAIL  $cmd has an unexpected dollar expansion" >&2; exit 1; }
+  if grep -q '^!' "$cmd"; then
+    echo "FAIL  $cmd has a shell block that OpenCode would execute" >&2
+    exit 1
+  fi
+  # the body is generated, not retyped: compare it to the skill's body exactly
+  skill_body="$(awk 'NR==1 && $0=="---" { in_fm=1; next } in_fm && $0=="---" { in_fm=0; next } !in_fm' \
+    "$repo_root/skills/$name/SKILL.md" | sed '/./,$!d')"
+  command_body="$(awk 'NR==1 && $0=="---" { in_fm=1; next } in_fm && $0=="---" { in_fm=0; next } !in_fm' \
+    "$cmd" | sed '/./,$!d')"
+  [ "$skill_body" = "$command_body" ] \
+    || { echo "FAIL  $cmd body drifted from skills/$name/SKILL.md" >&2; exit 1; }
+  if grep -q "^name: $name\$" "$cmd"; then
+    echo "FAIL  $cmd kept skill-only frontmatter" >&2
+    exit 1
+  fi
+done
 # rewriting on rerun keeps one frontmatter block and the marker
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent opencode >/dev/null
-[ "$(sed -n '1p' "$orchestrate_cmd")" = "---" ] && [ "$(sed -n '4p' "$orchestrate_cmd")" = "---" ] \
-  || { echo "FAIL  $orchestrate_cmd frontmatter duplicated on rerun" >&2; exit 1; }
+for name in orchestrate compare; do
+  cmd="$tmp_home/.config/opencode/commands/$name.md"
+  [ "$(sed -n '1p' "$cmd")" = "---" ] && [ "$(sed -n '4p' "$cmd")" = "---" ] \
+    || { echo "FAIL  $cmd frontmatter duplicated on rerun" >&2; exit 1; }
+done
 
-# a user-authored command with our name must survive an install untouched
+# user-authored commands with our names must survive an install untouched
 foreign_home="$tmp_root/foreign home"
 mkdir -p "$foreign_home/.config/opencode/commands"
-printf 'user command\n' >"$foreign_home/.config/opencode/commands/orchestrate.md"
+for name in orchestrate compare; do
+  printf 'user command\n' >"$foreign_home/.config/opencode/commands/$name.md"
+done
 out="$(HOME="$foreign_home" XDG_CONFIG_HOME="$foreign_home/.config" XDG_DATA_HOME="$foreign_home/.local/share" XDG_STATE_HOME="$foreign_home/.local/state" \
   "$repo_root/scripts/install.sh" --agent opencode --no-hooks 2>&1)"
-[ "$(cat "$foreign_home/.config/opencode/commands/orchestrate.md")" = "user command" ] \
-  || { echo "FAIL  install overwrote a user-authored orchestrate command" >&2; exit 1; }
-echo "$out" | grep -q 'NOT installed' \
-  || { echo "FAIL  install did not announce the foreign command" >&2; exit 1; }
+for name in orchestrate compare; do
+  [ "$(cat "$foreign_home/.config/opencode/commands/$name.md")" = "user command" ] \
+    || { echo "FAIL  install overwrote a user-authored $name command" >&2; exit 1; }
+  echo "$out" | grep -q "command  $name NOT installed" \
+    || { echo "FAIL  install did not announce the foreign $name command" >&2; exit 1; }
+done
 
 # OpenCode resolves its global config through XDG_CONFIG_HOME; every path the
 # installer writes for it must follow that root, not a hardcoded ~/.config.
@@ -149,13 +159,23 @@ fi
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent gemini >/dev/null
 assert_skill_installed "$tmp_home/.gemini/skills" report-changes
 
-HOME="$tmp_home" "$repo_root/scripts/install.sh" --all >/dev/null
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --all 2>&1)"
 assert_skill_installed "$tmp_home/.claude/skills" report-changes
 assert_skill_installed "$tmp_home/.agents/skills" report-changes
 assert_skill_installed "$tmp_home/.codex/skills" report-changes
 assert_skill_installed "$tmp_home/.gemini/skills" report-changes
 assert_skill_installed "$tmp_home/.gemini/antigravity/skills" report-changes
 assert_skill_installed "$tmp_home/.config/opencode/skills" report-changes
+# the PATH note is printed once for however many commands were installed
+[ "$(printf '%s\n' "$out" | grep -c 'is not on your PATH' || true)" -le 1 ] \
+  || { echo "FAIL  the PATH note was printed more than once" >&2; exit 1; }
+
+# the compare skill's PATH command, same shape as opencode-delegate
+compare_repo_script="$repo_root/skills/compare/scripts/compare.sh"
+compare_bin="$tmp_home/.local/bin/model-compare"
+[ -L "$compare_bin" ] || fail "expected $compare_bin"
+[ "$(readlink "$compare_bin")" = "$compare_repo_script" ] \
+  || fail "model-compare does not point at the checkout: $(readlink "$compare_bin")"
 
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex --copy >/dev/null
 if [ -L "$tmp_home/.agents/skills/report-changes" ]; then
@@ -165,10 +185,13 @@ fi
 
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent opencode --copy >/dev/null
 [ -f "$orchestrate_cmd" ] || { echo "FAIL  --copy removed $orchestrate_cmd" >&2; exit 1; }
-if [ -L "$orchestrate_cmd" ]; then
-  echo "FAIL  --copy turned the generated command into a symlink" >&2
-  exit 1
-fi
+[ -f "$compare_cmd" ] || { echo "FAIL  --copy removed $compare_cmd" >&2; exit 1; }
+for cmd in "$orchestrate_cmd" "$compare_cmd"; do
+  if [ -L "$cmd" ]; then
+    echo "FAIL  --copy turned the generated command into a symlink" >&2
+    exit 1
+  fi
+done
 
 # the PATH entry is installed and actually RUNS from another cwd — asserting the
 # symlink exists would miss the script failing to find its own skill directory
@@ -192,6 +215,8 @@ grep -q 'opencode-subagent/scripts/delegate.sh' "$tmp_home/.claude/settings.json
 # so it needs its own rule or every delegation starts prompting again
 grep -q 'Bash(opencode-delegate:\*)' "$tmp_home/.claude/settings.json" \
   || { echo "FAIL  claude settings.json missing opencode-delegate allow rule" >&2; exit 1; }
+grep -q 'Bash(model-compare:\*)' "$tmp_home/.claude/settings.json" \
+  || { echo "FAIL  claude settings.json missing model-compare allow rule" >&2; exit 1; }
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --subagent-permissions </dev/null >/dev/null
 count="$(grep -c 'Bash(bash .*opencode-subagent/scripts/delegate.sh' "$tmp_home/.claude/settings.json")"
 if [ "$count" -ne 1 ]; then
@@ -216,6 +241,8 @@ grep -q 'delegate.sh' "$tmp_home/.config/opencode/opencode.json" \
   || { echo "FAIL  opencode.json missing delegate.sh permission" >&2; exit 1; }
 grep -q 'opencode-delegate' "$tmp_home/.config/opencode/opencode.json" \
   || { echo "FAIL  opencode.json missing opencode-delegate permission" >&2; exit 1; }
+grep -q 'model-compare' "$tmp_home/.config/opencode/opencode.json" \
+  || { echo "FAIL  opencode.json missing model-compare permission" >&2; exit 1; }
 
 # without the flag and without a TTY, no permissions are written
 rm -rf "$tmp_home/.claude/settings.json"
@@ -228,7 +255,9 @@ fi
 # --doctor reports the worker agent install state
 out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
 echo "$out" | grep -q 'worker' || { echo "FAIL  --doctor missing worker agent line" >&2; exit 1; }
-echo "$out" | grep -q 'orchestrate' || { echo "FAIL  --doctor missing orchestrate command line" >&2; exit 1; }
+echo "$out" | grep -q '^orchestrate ' || { echo "FAIL  --doctor missing orchestrate command line" >&2; exit 1; }
+echo "$out" | grep -q '^compare ' || { echo "FAIL  --doctor missing compare command line" >&2; exit 1; }
+echo "$out" | grep -q '^model-compare ' || { echo "FAIL  --doctor missing model-compare line" >&2; exit 1; }
 
 # --doctor reports on the three CLIs and jq
 out="$("$repo_root/scripts/install.sh" --doctor)"
@@ -395,6 +424,11 @@ runtime="$XDG_DATA_HOME/workflow-skills/opencode-subagent"
 [ -f "$runtime/.installed-by-workflow-skills" ] || fail "copy mode did not install the owned runtime"
 [ "$(readlink "$tmp_home/.local/bin/opencode-delegate")" = "$runtime/scripts/delegate.sh" ] \
   || fail "copy-mode PATH command does not point at the runtime: $(readlink "$tmp_home/.local/bin/opencode-delegate")"
+compare_runtime="$XDG_DATA_HOME/workflow-skills/compare"
+[ -f "$compare_runtime/.installed-by-workflow-skills" ] || fail "copy mode did not mark the owned compare runtime"
+[ -f "$compare_runtime/compare.sh" ] || fail "copy mode did not copy compare.sh"
+[ "$(readlink "$tmp_home/.local/bin/model-compare")" = "$compare_runtime/compare.sh" ] \
+  || fail "copy-mode model-compare does not point at the owned copy: $(readlink "$tmp_home/.local/bin/model-compare")"
 rm -rf "$checkout"
 out="$(cd / && HOME="$tmp_home" PATH="$tmp_home/.local/bin:$PATH" opencode-delegate route identity)" \
   || fail "copy-mode PATH command broke after removing the checkout: $out"

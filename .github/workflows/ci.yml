@@ -19,5 +19,7 @@ jobs:
         run: python3 scripts/test-context-watch.py
       - name: Test subagent orchestration
         run: bash scripts/test-subagent-scripts.sh
+      - name: Test compare helper
+        run: bash scripts/test-compare.sh
       - name: Lint skills
         run: bash scripts/lint-skills.sh

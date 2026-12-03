@@ -8,3 +8,7 @@ Claude Code, Codex and OpenCode all consume `SKILL.md`, but only Claude Code and
 - `scripts/test-install.sh` asserts exact body equality, the YAML shape, no unexpected `$` expansion, no shell block, the XDG and `OPENCODE_CONFIG_DIR` paths, and the foreign-file guard.
 - A description the installer cannot copy as valid YAML stops the install instead of leaving a stale command behind.
 - `delegate.sh` resolves the agent directory with the same config ladder, covered by `scripts/test-subagent-scripts.sh`.
+
+## Amendment: a list of generated commands (2026-12-03)
+
+`/compare` follows the same contract, so the installer generates one command per skill in a fixed list (`orchestrate`, `compare`) instead of a single hard-coded one. Every rule above applies to each entry: description copied as a quoted scalar, body unchanged, marker comment, foreign-file guard, no `$` or `!` lines in the skill body. A skill whose helper script must be reachable from the generated command also gets a PATH command from the installer, the way `opencode-delegate` does: `/compare` uses `model-compare`, with `bash <skill dir>/scripts/compare.sh` as the fallback the skill names. `scripts/install.sh` stays the primary install path for these commands, since `npx skills` and the Claude Code plugin install skills but not OpenCode commands.
