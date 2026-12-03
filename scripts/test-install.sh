@@ -170,17 +170,12 @@ assert_skill_installed "$tmp_home/.config/opencode/skills" report-changes
 [ "$(printf '%s\n' "$out" | grep -c 'is not on your PATH' || true)" -le 1 ] \
   || { echo "FAIL  the PATH note was printed more than once" >&2; exit 1; }
 
-# the compare skill's PATH command, same shape as opencode-delegate. Skip only
-# while the repo lacks its script (a concurrent worker may still be writing it).
+# the compare skill's PATH command, same shape as opencode-delegate
 compare_repo_script="$repo_root/skills/compare/scripts/compare.sh"
-if [ -f "$compare_repo_script" ]; then
-  compare_bin="$tmp_home/.local/bin/model-compare"
-  [ -L "$compare_bin" ] || { echo "FAIL  expected $compare_bin" >&2; exit 1; }
-  [ "$(readlink "$compare_bin")" = "$compare_repo_script" ] \
-    || { echo "FAIL  model-compare does not point at the checkout: $(readlink "$compare_bin")" >&2; exit 1; }
-else
-  echo "skip  model-compare PATH assertions: $compare_repo_script is absent"
-fi
+compare_bin="$tmp_home/.local/bin/model-compare"
+[ -L "$compare_bin" ] || fail "expected $compare_bin"
+[ "$(readlink "$compare_bin")" = "$compare_repo_script" ] \
+  || fail "model-compare does not point at the checkout: $(readlink "$compare_bin")"
 
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex --copy >/dev/null
 if [ -L "$tmp_home/.agents/skills/report-changes" ]; then
@@ -429,15 +424,11 @@ runtime="$XDG_DATA_HOME/workflow-skills/opencode-subagent"
 [ -f "$runtime/.installed-by-workflow-skills" ] || fail "copy mode did not install the owned runtime"
 [ "$(readlink "$tmp_home/.local/bin/opencode-delegate")" = "$runtime/scripts/delegate.sh" ] \
   || fail "copy-mode PATH command does not point at the runtime: $(readlink "$tmp_home/.local/bin/opencode-delegate")"
-if [ -f "$repo_root/skills/compare/scripts/compare.sh" ]; then
-  compare_runtime="$XDG_DATA_HOME/workflow-skills/compare"
-  [ -f "$compare_runtime/.installed-by-workflow-skills" ] || fail "copy mode did not mark the owned compare runtime"
-  [ -f "$compare_runtime/compare.sh" ] || fail "copy mode did not copy compare.sh"
-  [ "$(readlink "$tmp_home/.local/bin/model-compare")" = "$compare_runtime/compare.sh" ] \
-    || fail "copy-mode model-compare does not point at the owned copy: $(readlink "$tmp_home/.local/bin/model-compare")"
-else
-  echo "skip  model-compare copy-mode assertions: skills/compare/scripts/compare.sh is absent"
-fi
+compare_runtime="$XDG_DATA_HOME/workflow-skills/compare"
+[ -f "$compare_runtime/.installed-by-workflow-skills" ] || fail "copy mode did not mark the owned compare runtime"
+[ -f "$compare_runtime/compare.sh" ] || fail "copy mode did not copy compare.sh"
+[ "$(readlink "$tmp_home/.local/bin/model-compare")" = "$compare_runtime/compare.sh" ] \
+  || fail "copy-mode model-compare does not point at the owned copy: $(readlink "$tmp_home/.local/bin/model-compare")"
 rm -rf "$checkout"
 out="$(cd / && HOME="$tmp_home" PATH="$tmp_home/.local/bin:$PATH" opencode-delegate route identity)" \
   || fail "copy-mode PATH command broke after removing the checkout: $out"
