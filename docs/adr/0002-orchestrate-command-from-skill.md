@@ -12,3 +12,7 @@ Claude Code, Codex and OpenCode all consume `SKILL.md`, but only Claude Code and
 ## Amendment: a list of generated commands (2026-12-03)
 
 `/compare` follows the same contract, so the installer generates one command per skill in a fixed list (`orchestrate`, `compare`) instead of a single hard-coded one. Every rule above applies to each entry: description copied as a quoted scalar, body unchanged, marker comment, foreign-file guard, no `$` or `!` lines in the skill body. A skill whose helper script must be reachable from the generated command also gets a PATH command from the installer, the way `opencode-delegate` does: `/compare` uses `model-compare`, with `bash <skill dir>/scripts/compare.sh` as the fallback the skill names. `scripts/install.sh` stays the primary install path for these commands, since `npx skills` and the Claude Code plugin install skills but not OpenCode commands.
+
+## Amendment: `/frugal` joins the list (2026-12-03)
+
+`/frugal` is a prompt-only skill with the same contract, so it is a third entry in the generated-command list (`orchestrate`, `compare`, `frugal`). No rule above changes.

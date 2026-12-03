@@ -151,18 +151,15 @@ doctor() {
     printf '%-10s none  %s (delegate.sh installs it on first launch)\n' "worker" "$worker"
   fi
   local conf="${XDG_CONFIG_HOME:-$HOME/.config}/workflow-skills/subagents.conf"
-  local oc_command="$(opencode_config_dir)/commands/orchestrate.md"
-  if [ -e "$oc_command" ]; then
-    printf '%-10s ok    %s\n' "orchestrate" "$oc_command"
-  else
-    printf '%-10s none  /orchestrate is not installed for OpenCode (run install.sh --agent opencode)\n' "orchestrate"
-  fi
-  local compare_command="$(opencode_config_dir)/commands/compare.md"
-  if [ -e "$compare_command" ]; then
-    printf '%-10s ok    %s\n' "compare" "$compare_command"
-  else
-    printf '%-10s none  /compare is not installed for OpenCode (run install.sh --agent opencode)\n' "compare"
-  fi
+  local name oc_command
+  for name in orchestrate compare frugal; do
+    oc_command="$(opencode_config_dir)/commands/$name.md"
+    if [ -e "$oc_command" ]; then
+      printf '%-10s ok    %s\n' "$name" "$oc_command"
+    else
+      printf '%-10s none  /%s is not installed for OpenCode (run install.sh --agent opencode)\n' "$name" "$name"
+    fi
+  done
   if [ -f "$conf" ]; then
     printf '%-10s ok    %s\n' "conf" "$conf"
     sed 's/^/           /' "$conf"
@@ -662,13 +659,13 @@ install_into() {
   done
 }
 
-# OpenCode commands are separate from skills, so a skill reaches `/orchestrate`
-# or `/compare` only through a command file. Generate each from its own skill
+# OpenCode commands are separate from skills, so a skill reaches `/orchestrate`,
+# `/compare` or `/frugal` only through a command file. Generate each from its own skill
 # body: one source of truth, and the file is rewritten on every install so it
 # cannot drift silently. One skill failing does not stop the others.
 install_opencode_commands() {
   local name status=0
-  local opencode_commands=(orchestrate compare)
+  local opencode_commands=(orchestrate compare frugal)
 
   for name in "${opencode_commands[@]}"; do
     install_opencode_command "$name" || status=1
