@@ -45,7 +45,8 @@ grep -q '^name: workflow-worker$' "$worker" \
 # frontmatter. Each command gets the same checks.
 orchestrate_cmd="$tmp_home/.config/opencode/commands/orchestrate.md"
 compare_cmd="$tmp_home/.config/opencode/commands/compare.md"
-for name in orchestrate compare; do
+frugal_cmd="$tmp_home/.config/opencode/commands/frugal.md"
+for name in orchestrate compare frugal; do
   cmd="$tmp_home/.config/opencode/commands/$name.md"
   [ -f "$cmd" ] || { echo "FAIL  expected $cmd" >&2; exit 1; }
   grep -q '^description: .' "$cmd" \
@@ -93,7 +94,7 @@ PY
 done
 # rewriting on rerun keeps one frontmatter block and the marker
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent opencode >/dev/null
-for name in orchestrate compare; do
+for name in orchestrate compare frugal; do
   cmd="$tmp_home/.config/opencode/commands/$name.md"
   [ "$(sed -n '1p' "$cmd")" = "---" ] && [ "$(sed -n '4p' "$cmd")" = "---" ] \
     || { echo "FAIL  $cmd frontmatter duplicated on rerun" >&2; exit 1; }
@@ -102,12 +103,12 @@ done
 # user-authored commands with our names must survive an install untouched
 foreign_home="$tmp_root/foreign home"
 mkdir -p "$foreign_home/.config/opencode/commands"
-for name in orchestrate compare; do
+for name in orchestrate compare frugal; do
   printf 'user command\n' >"$foreign_home/.config/opencode/commands/$name.md"
 done
 out="$(HOME="$foreign_home" XDG_CONFIG_HOME="$foreign_home/.config" XDG_DATA_HOME="$foreign_home/.local/share" XDG_STATE_HOME="$foreign_home/.local/state" \
   "$repo_root/scripts/install.sh" --agent opencode --no-hooks 2>&1)"
-for name in orchestrate compare; do
+for name in orchestrate compare frugal; do
   [ "$(cat "$foreign_home/.config/opencode/commands/$name.md")" = "user command" ] \
     || { echo "FAIL  install overwrote a user-authored $name command" >&2; exit 1; }
   echo "$out" | grep -q "command  $name NOT installed" \
@@ -186,7 +187,8 @@ fi
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent opencode --copy >/dev/null
 [ -f "$orchestrate_cmd" ] || { echo "FAIL  --copy removed $orchestrate_cmd" >&2; exit 1; }
 [ -f "$compare_cmd" ] || { echo "FAIL  --copy removed $compare_cmd" >&2; exit 1; }
-for cmd in "$orchestrate_cmd" "$compare_cmd"; do
+[ -f "$frugal_cmd" ] || { echo "FAIL  --copy removed $frugal_cmd" >&2; exit 1; }
+for cmd in "$orchestrate_cmd" "$compare_cmd" "$frugal_cmd"; do
   if [ -L "$cmd" ]; then
     echo "FAIL  --copy turned the generated command into a symlink" >&2
     exit 1
@@ -257,6 +259,7 @@ out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
 echo "$out" | grep -q 'worker' || { echo "FAIL  --doctor missing worker agent line" >&2; exit 1; }
 echo "$out" | grep -q '^orchestrate ' || { echo "FAIL  --doctor missing orchestrate command line" >&2; exit 1; }
 echo "$out" | grep -q '^compare ' || { echo "FAIL  --doctor missing compare command line" >&2; exit 1; }
+echo "$out" | grep -q '^frugal ' || { echo "FAIL  --doctor missing frugal command line" >&2; exit 1; }
 echo "$out" | grep -q '^model-compare ' || { echo "FAIL  --doctor missing model-compare line" >&2; exit 1; }
 
 # --doctor reports on the three CLIs and jq
