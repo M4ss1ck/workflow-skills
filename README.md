@@ -60,7 +60,7 @@ cd workflow-skills
 scripts/install.sh                  # ~/.claude/skills (default)
 scripts/install.sh --agent codex    # ~/.agents/skills and ~/.codex/skills
 scripts/install.sh --agent gemini   # ~/.gemini/skills
-scripts/install.sh --agent opencode # OpenCode config dir: skills, agents, /orchestrate
+scripts/install.sh --agent opencode # OpenCode config dir: skills, agents, /orchestrate and /compare
 scripts/install.sh --all            # every known target
 scripts/install.sh --copy           # copy instead of symlink
 scripts/install.sh --dir PATH       # custom skills directory
@@ -78,7 +78,7 @@ scripts/install.sh --remove-context-watch          # remove only the context-wat
 
 The skill is the portable core: Claude Code loads `skills/<name>/SKILL.md` and exposes it as `/<name>`, and Codex loads the same skill and invokes it as `$orchestrate` or through `/skills`. The Claude Code plugin namespaces it as `/workflow-skills:orchestrate`.
 
-OpenCode keeps commands in a registry separate from skills, so `scripts/install.sh --agent opencode` also writes `orchestrate.md` under OpenCode's config directory (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). It is generated from `skills/orchestrate/SKILL.md` with OpenCode frontmatter and the same body, so the body has one source. It is a generated copy, not a symlink: re-run the installer after editing the skill. The installer refuses to overwrite a command file it did not generate. Codex custom slash prompts are deprecated and live only under `~/.codex/prompts`, so this repo does not ship one.
+OpenCode keeps commands in a registry separate from skills, so `scripts/install.sh --agent opencode` also writes `orchestrate.md` and `compare.md` under OpenCode's config directory (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). Each is generated from its own skill (`skills/orchestrate/SKILL.md`, `skills/compare/SKILL.md`) with OpenCode frontmatter and the same body, so the body has one source. They are generated copies, not symlinks: re-run the installer after editing a skill. The installer refuses to overwrite a command file it did not generate. Codex custom slash prompts are deprecated and live only under `~/.codex/prompts`, so this repo does not ship one.
 
 ## Native delegation routing
 

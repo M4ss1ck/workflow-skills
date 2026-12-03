@@ -33,6 +33,7 @@ hooks_mode="install"
 context_watch_mode="install"
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 runtime_dir="$data_home/workflow-skills/opencode-subagent"
+compare_dir="$data_home/workflow-skills/compare"
 runtime_marker=".installed-by-workflow-skills"
 
 agent_names=(claude agents codex gemini antigravity opencode)
@@ -138,6 +139,11 @@ doctor() {
   else
     printf '%-10s none  opencode-delegate not on PATH (run install.sh to add it)\n' "delegate"
   fi
+  if command -v model-compare >/dev/null 2>&1; then
+    printf '%-10s ok    %s\n' "model-compare" "$(command -v model-compare)"
+  else
+    printf '%-10s none  model-compare not on PATH (run install.sh to add it)\n' "model-compare"
+  fi
   local worker="$(opencode_config_dir)/agent/workflow-worker.md"
   if [ -e "$worker" ]; then
     printf '%-10s ok    %s\n' "worker" "$worker"
@@ -150,6 +156,12 @@ doctor() {
     printf '%-10s ok    %s\n' "orchestrate" "$oc_command"
   else
     printf '%-10s none  /orchestrate is not installed for OpenCode (run install.sh --agent opencode)\n' "orchestrate"
+  fi
+  local compare_command="$(opencode_config_dir)/commands/compare.md"
+  if [ -e "$compare_command" ]; then
+    printf '%-10s ok    %s\n' "compare" "$compare_command"
+  else
+    printf '%-10s none  /compare is not installed for OpenCode (run install.sh --agent opencode)\n' "compare"
   fi
   if [ -f "$conf" ]; then
     printf '%-10s ok    %s\n' "conf" "$conf"
@@ -208,33 +220,82 @@ install_runtime() {
 }
 runtime_conflict=0
 
-install_delegate_command() {
-  local src
-  src="$(delegate_entry)"
-  local bin_dir="$HOME/.local/bin"
-  local dest="$bin_dir/opencode-delegate"
+# The compare skill ships one script too; copy mode keeps its own owned copy so
+# `model-compare` survives the checkout being moved or deleted.
+compare_entry() {
+  if [ "$mode" = "copy" ]; then
+    echo "$compare_dir/compare.sh"
+  else
+    echo "$repo_root/skills/compare/scripts/compare.sh"
+  fi
+}
+
+install_compare_runtime() {
+  local src="$skills_src/compare/scripts/compare.sh"
+  local tmp
+
+  [ "$mode" = "copy" ] || return 0
+  [ -f "$src" ] || return 0
+  if [ -e "$compare_dir" ] && [ ! -e "$compare_dir/$runtime_marker" ]; then
+    echo "runtime  $compare_dir exists and was not installed by workflow-skills; leaving it alone" >&2
+    compare_conflict=1
+    return 0
+  fi
+  mkdir -p "$compare_dir"
+  tmp="$compare_dir/compare.sh.tmp.$$"
+  cp "$src" "$tmp"
+  chmod 755 "$tmp"
+  : >"$compare_dir/$runtime_marker"
+  mv "$tmp" "$compare_dir/compare.sh"
+  echo "runtime  compare -> $compare_dir"
+}
+compare_conflict=0
+
+# One PATH command: a stable name pointing at a script that works from any cwd.
+# Returns non-zero when it installed nothing, so the caller can print the PATH
+# note only when at least one command landed.
+install_path_command() {
+  local name="$1" src="$2" dest="$3"
+  local bin_dir
+  bin_dir="$(dirname "$dest")"
   local current=""
 
-  [ -f "$src" ] || return 0
-  [ "$runtime_conflict" -eq 0 ] || return 0
+  [ -f "$src" ] || return 1
 
   if [ -L "$dest" ]; then
     current="$(readlink "$dest")"
   elif [ -e "$dest" ]; then
-    echo "command  opencode-delegate -> $dest exists and is not a symlink; leaving it alone" >&2
-    return 0
+    echo "command  $name -> $dest exists and is not a symlink; leaving it alone" >&2
+    return 2
   fi
 
   mkdir -p "$bin_dir"
   if [ -n "$current" ] && [ "$current" != "$src" ]; then
-    echo "command  opencode-delegate REPOINTED from $current"
+    echo "command  $name REPOINTED from $current"
   fi
   ln -sfn "$src" "$dest"
-  echo "command  opencode-delegate -> $dest"
+  echo "command  $name -> $dest"
+}
 
+install_delegate_command() {
+  [ "$runtime_conflict" -eq 0 ] || return 1
+  install_path_command opencode-delegate "$(delegate_entry)" "$HOME/.local/bin/opencode-delegate"
+}
+
+install_compare_command() {
+  [ "$compare_conflict" -eq 0 ] || return 1
+  install_path_command model-compare "$(compare_entry)" "$HOME/.local/bin/model-compare"
+}
+
+install_path_commands() {
+  local bin_note=0
+  if install_delegate_command; then bin_note=1; fi
+  if install_compare_command; then bin_note=1; fi
+
+  [ "$bin_note" -eq 1 ] || return 0
   case ":$PATH:" in
-    *":$bin_dir:"*) ;;
-    *) echo "command  NOTE: $bin_dir is not on your PATH; add it or call the script by path" >&2 ;;
+    *":$HOME/.local/bin:"*) ;;
+    *) echo "command  NOTE: $HOME/.local/bin is not on your PATH; add it or call the script by path" >&2 ;;
   esac
 }
 
@@ -252,6 +313,7 @@ allow = data.setdefault("permissions", {}).setdefault("allow", [])
 rules = [
     f"Bash(bash {home}/.claude/skills/opencode-subagent/scripts/delegate.sh:*)",
     "Bash(opencode-delegate:*)",
+    "Bash(model-compare:*)",
 ]
 for rule in rules:
     if rule not in allow:
@@ -290,6 +352,7 @@ if os.path.exists(path):
 bash_rules = data.setdefault("permission", {}).setdefault("bash", {})
 bash_rules["*delegate.sh*"] = "allow"
 bash_rules["*opencode-delegate*"] = "allow"
+bash_rules["*model-compare*"] = "allow"
 with open(path, "w") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
@@ -600,26 +663,38 @@ install_into() {
 }
 
 # OpenCode commands are separate from skills, so a skill reaches `/orchestrate`
-# only through a command file. Generate it from the skill body: one source of
-# truth, and the file is rewritten on every install so it cannot drift silently.
+# or `/compare` only through a command file. Generate each from its own skill
+# body: one source of truth, and the file is rewritten on every install so it
+# cannot drift silently. One skill failing does not stop the others.
 install_opencode_commands() {
+  local name status=0
+  local opencode_commands=(orchestrate compare)
+
+  for name in "${opencode_commands[@]}"; do
+    install_opencode_command "$name" || status=1
+  done
+  return "$status"
+}
+
+install_opencode_command() {
+  local name="$1"
   local dest_dir="$(opencode_config_dir)/commands"
-  local src="$skills_src/orchestrate/SKILL.md"
-  local dest="$dest_dir/orchestrate.md"
-  local marker="Generated by workflow-skills install.sh from skills/orchestrate/SKILL.md"
+  local src="$skills_src/$name/SKILL.md"
+  local dest="$dest_dir/$name.md"
+  local marker="Generated by workflow-skills install.sh from skills/$name/SKILL.md"
   local description tmp inner
 
   [ -f "$src" ] || return 0
   mkdir -p "$dest_dir"
 
   if [ -e "$dest" ] && ! grep -qF "$marker" "$dest" 2>/dev/null; then
-    echo "command  orchestrate NOT installed: $dest exists and is not managed by workflow-skills" >&2
+    echo "command  $name NOT installed: $dest exists and is not managed by workflow-skills" >&2
     return 0
   fi
 
   description="$(awk 'NR==1{next} /^---[[:space:]]*$/{exit} /^description:[[:space:]]*/{sub(/^description:[[:space:]]*/, ""); print; exit}' "$src")"
   if [ -z "$description" ] || [ "${#description}" -lt 3 ]; then
-    echo "command  orchestrate NOT installed: $src has no usable description" >&2
+    echo "command  $name NOT installed: $src has no usable description" >&2
     return 1
   fi
   # OpenCode reads this as YAML. Only a quoted single-line scalar is copied;
@@ -630,7 +705,7 @@ install_opencode_commands() {
       inner="$(printf '%s' "$inner" | sed "s/''//g")"
       case "$inner" in
         *"'"*)
-          echo "command  orchestrate NOT installed: the description in $src needs its inner single quotes doubled" >&2
+          echo "command  $name NOT installed: the description in $src needs its inner single quotes doubled" >&2
           return 1
           ;;
       esac
@@ -639,13 +714,13 @@ install_opencode_commands() {
       inner="${description:1:${#description}-2}"
       case "$inner" in
         *'"'*)
-          echo "command  orchestrate NOT installed: the description in $src has an inner double quote; use a single-quoted scalar" >&2
+          echo "command  $name NOT installed: the description in $src has an inner double quote; use a single-quoted scalar" >&2
           return 1
           ;;
       esac
       ;;
     *)
-      echo "command  orchestrate NOT installed: the description in $src must be a single-line quoted YAML scalar" >&2
+      echo "command  $name NOT installed: the description in $src must be a single-line quoted YAML scalar" >&2
       return 1
       ;;
   esac
@@ -659,7 +734,7 @@ install_opencode_commands() {
     awk 'NR==1 && $0=="---" { in_fm=1; next } in_fm && $0=="---" { in_fm=0; next } !in_fm' "$src"
   } >"$tmp"
   mv "$tmp" "$dest"
-  echo "command  orchestrate -> $dest"
+  echo "command  $name -> $dest"
 }
 
 # Skills that ship an OpenCode agent definition need it in OpenCode's agent
@@ -688,7 +763,8 @@ for target in "${targets[@]}"; do
 done
 
 install_runtime
-install_delegate_command
+install_compare_runtime
+install_path_commands
 
 enforcing=0
 for host in ${selected_hosts[@]+"${selected_hosts[@]}"}; do

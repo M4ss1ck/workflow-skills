@@ -36,3 +36,24 @@ _Avoid_: Local config, project config
 
 **Effective config**:
 The settings actually in force for a given working directory after the repo config is layered over the global config, each value traceable to where it came from.
+
+## Compare
+
+**Comparison**:
+Running the same work through two candidates on different models, under the same supervision, so the user can pick the better result and learn which model suits that kind of work.
+_Avoid_: Bake-off, race, duel
+
+**Candidate**:
+One model's attempt at the whole work in a comparison, on its own isolated copy of the repository. It may finish, stall blocked, or be cancelled; each outcome is evidence.
+_Avoid_: Contestant, entry, run
+
+**Acceptance criteria**:
+What both candidates are judged against, written down and frozen before either one starts.
+
+**Verdict**:
+The orchestrator's factual side-by-side of the candidates against the acceptance criteria, ending in a suggested pick. The user makes the pick.
+_Avoid_: Decision, winner selection
+
+**Comparison brief**:
+The acceptance criteria and the plan of a comparison, written once before the candidates start and never edited afterwards.
+_Avoid_: Ledger, state file
