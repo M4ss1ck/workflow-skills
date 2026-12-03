@@ -108,6 +108,8 @@ else
   code=$?
 fi
 [ "$code" -eq 2 ] || fail "bad slug exited $code, want 2"
+long_slug="$(printf 'a%.0s' $(seq 41))"
+expect_fail "init with a slug over 40 chars" bash -c "cd '$repo' && bash '$compare' init $long_slug a b"
 ok "init refusals"
 
 # a blocked second worktree must roll back the dir, the first worktree and branches
@@ -134,6 +136,8 @@ ok "init rollback"
   echo two >u2.txt
   git add u2.txt
   git commit -qm "unit 2" -m "Compare-Unit: 2"
+  echo fix >>u2.txt
+  git commit -qam "unit 2 fix" -m "Compare-Unit: 2"
 )
 : >"$wt_a/scratch.txt"
 task_dir="$XDG_STATE_HOME/workflow-skills/subagents/task_fake123"
@@ -141,13 +145,25 @@ mkdir -p "$task_dir"
 jq -n --arg cwd "$wt_a" '{ cwd: $cwd, state: "awaiting_supervisor" }' >"$task_dir/task.json"
 
 out="$(cd "$repo" && run status cmp-one)"
-grep -q '^commits 2$' <<<"$out" || fail "status commits is not 2: $out"
+grep -q '^commits 3$' <<<"$out" || fail "status commits is not 3: $out"
+grep -q 'brief.md (missing)$' <<<"$out" || fail "status does not flag a missing brief: $out"
 grep -q '^units 1,2$' <<<"$out" || fail "status units is not 1,2: $out"
 grep -q '^dirty 1$' <<<"$out" || fail "status dirty is not 1: $out"
 grep -q '^task task_fake123 awaiting_supervisor$' <<<"$out" || fail "status missed the task line: $out"
 wt_status="$(cd "$wt_a" && run status cmp-one)"
 grep -q '^units 1,2$' <<<"$wt_status" \
   || fail "status does not resolve the repo from a candidate worktree: $wt_status"
+
+: >"$common/compare/cmp-one/brief.md"
+out="$(cd "$repo" && run status cmp-one)"
+grep -q 'brief.md (missing)' <<<"$out" && fail "status flags a brief that exists: $out"
+# a directory that is no longer a worktree must not abort the report
+mv "$wt_a/.git" "$wt_a/.git.off"
+out="$(cd "$repo" && run status cmp-one)" || fail "status aborted on a broken worktree"
+grep -q '^dirty n/a (not a git worktree)$' <<<"$out" || fail "broken worktree not reported: $out"
+grep -q "^candidate $(sed -n 2p "$common/compare/cmp-one/candidates" | cut -f1)$" <<<"$out" \
+  || fail "status stopped before the second candidate: $out"
+mv "$wt_a/.git.off" "$wt_a/.git"
 
 git -C "$repo" worktree remove "$wt_b"
 git -C "$repo" branch -D "$br_b" >/dev/null
@@ -220,8 +236,8 @@ while IFS= read -r line; do
   fi
 done <"$tmp_root/picked-blocks"
 [ -n "$last" ] || fail "no bash block in --picked output"
-[ "$(printf '%s' "$last" | grep -c .)" -eq 1 ] || fail "last --picked block is not a single command: $last"
-grep -q "^rm -r $clean_dir$" <<<"$last" || fail "last --picked block is not the comparison rm: $last"
+grep -q "^rmdir " <<<"$last" || fail "last --picked block is not the folder rmdir: $last"
+grep -q "^rm -r $clean_dir$" <<<"$picked" || fail "--picked lost the comparison rm: $picked"
 ok "cleanup-cmds picked"
 
 # the merge gate runs for real: a stub gh says MERGED, then OPEN

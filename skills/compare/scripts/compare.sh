@@ -103,6 +103,8 @@ cmd_init() {
 
   [[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] \
     || reject_slug "invalid comparison slug '$slug': it must match ^[a-z0-9]+(-[a-z0-9]+)*$"
+  # routing assignments (compare-SLUG-a-uN) are capped at 64 characters
+  [ "${#slug}" -le 40 ] || reject_slug "comparison slug '$slug' is longer than 40 characters"
   [ "$model_a" != "$model_b" ] \
     || die "the two candidates must use different models (both are '$model_a')"
 
@@ -205,6 +207,11 @@ cmd_status() {
   load_comparison "$slug"
   local base_sha cand model wt br
   base_sha="$(cat "$COMP_DIR/base" 2>/dev/null || true)"
+  if [ -f "$COMP_DIR/brief.md" ]; then
+    printf 'brief %s/brief.md\n' "$COMP_DIR"
+  else
+    printf 'brief %s/brief.md (missing)\n' "$COMP_DIR"
+  fi
   while IFS=$'\t' read -r cand model wt br; do
     [ -n "$cand" ] || continue
     printf 'candidate %s\n' "$cand"
@@ -229,14 +236,18 @@ cmd_status() {
       units="$(git -C "$REPO" log --reverse \
         --format='%(trailers:key=Compare-Unit,valueonly)' "$base_sha..$br" 2>/dev/null \
         | grep -v '^[[:space:]]*$' || true)"
-      units="$(printf '%s\n' "$units" | grep . | paste -sd, - || true)"
+      units="$(printf '%s\n' "$units" | grep . | awk '!seen[$0]++' | paste -sd, - || true)"
     fi
     [ -n "$units" ] || units="none"
     printf 'commits %s\n' "$commits"
     printf 'units %s\n' "$units"
 
     if [ -d "$wt" ]; then
-      dirty="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+      if git -C "$wt" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+        dirty="$(git -C "$wt" status --porcelain 2>/dev/null | wc -l | tr -d ' ')"
+      else
+        dirty="n/a (not a git worktree)"
+      fi
     else
       dirty="n/a"
     fi
@@ -322,7 +333,11 @@ cmd_cleanup_cmds() {
   if [ "$picked" -eq 1 ]; then
     printf '```bash\n'
     printf 'rm -r %q\n' "$COMP_DIR"
-    printf '```\n'
+    printf '```\n\n'
+    printf '```bash\n'
+    printf 'rmdir %q %q\n' "$(dirname "$wt")" "$(dirname "$(dirname "$wt")")"
+    printf '```\n\n'
+    printf 'rmdir removes the now-empty worktree folders and refuses any that still hold something.\n'
   fi
 }
 
