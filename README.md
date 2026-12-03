@@ -13,6 +13,7 @@ The `skills/` directory is the source of truth and follows the open `SKILL.md` l
 | [follow-plan](skills/follow-plan/SKILL.md) | Executes provided plans exactly, stopping for unresolved decisions instead of improvising or silently deviating. |
 | [opencode-subagent](skills/opencode-subagent/SKILL.md) | Delegate bounded, mechanically verifiable implementation work to a constrained OpenCode worker running a cheap model, then verify the result independently. Requires OpenCode 2.x (1.x is no longer supported). |
 | [orchestrate](skills/orchestrate/SKILL.md) | `/orchestrate <issue or brief>` runs the whole delegation loop: fetch the ticket, branch, one verified packet per committable unit, commit and push as it lands, then a PR. |
+| [compare](skills/compare/SKILL.md) | `/compare <issue or brief> <model A> <model B>` runs the same work through two models, each in its own worktree under the same supervision, then gives a factual verdict and a suggested pick, so you know which model to use for the next `/orchestrate`. |
 | [propose-commit-message](skills/propose-commit-message/SKILL.md) | Proposes a Conventional Commits message for the current work (staged changes if any) without committing. Pairs with report-changes at the end of a task. |
 | [context-watch](skills/context-watch/SKILL.md) | Reports how large the current Claude Code session's context is. Its companion hook warns once the context passes 200k and 400k tokens (see [Context watch](#context-watch)). |
 
@@ -65,7 +66,7 @@ scripts/install.sh --all            # every known target
 scripts/install.sh --copy           # copy instead of symlink
 scripts/install.sh --dir PATH       # custom skills directory
 scripts/install.sh --list-agents
-scripts/install.sh --doctor         # check CLIs, the worker, /orchestrate, and routing
+scripts/install.sh --doctor         # check CLIs, the worker, /orchestrate, /compare, model-compare, and routing
 scripts/install.sh --no-hooks       # skip every hook (delegation routing and context-watch)
 scripts/install.sh --no-context-watch               # skip only the context-watch hook
 scripts/install.sh --remove-hooks --agent claude   # remove only the hooks it added
