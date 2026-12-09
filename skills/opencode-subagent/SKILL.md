@@ -144,6 +144,8 @@ delegate → wait → interpret the worker outcome → verify independently
 
    `retry` reuses the session by default (`--new-session` to abandon it), and it keeps the Task's model: a bare `retry` never falls back to the currently configured worker model. Pass `--model` on the retry itself to run that attempt on a different model; the new model then becomes the Task's model for later retries. After two failed corrections, take over in-context.
 
+A terminal decision (`accept`, `reject`, `take_over`, plain `cancel`) archives the Task's Session, descendants included, so it leaves the OpenChamber and TUI default lists; the Session stays resumable and exportable by id, and `opencode session list` still shows it. `retry --new-session` archives the superseded Session at once; resuming an archived Session under a new Task unarchives it until that Task finishes. Pass `--keep-session` to `decide`/`cancel` to keep a Session visible. Archiving is best-effort and never blocks a decision. Run `opencode-delegate archive --dry-run` once to see the backlog it would clear from pre-existing finished Tasks.
+
 ### When the worker is BLOCKED
 
 The worker stops rather than invent architectural or product decisions; the Task moves to `supervisor: decision_required`. Answer it and resume the same session:

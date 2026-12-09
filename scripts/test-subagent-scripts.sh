@@ -27,6 +27,7 @@ run_delegate() {
   STUB_FRESH_HANG="${STUB_FRESH_HANG:-0}" \
   STUB_NO_FINAL="${STUB_NO_FINAL:-0}" \
   STUB_EXPORT_FAIL="${STUB_EXPORT_FAIL:-0}" \
+  STUB_API_FAIL="${STUB_API_FAIL:-0}" \
   STUB_STREAM_ERROR="${STUB_STREAM_ERROR:-}" \
   STUB_VERSION="${STUB_VERSION:-2.0.16}" \
   STUB_SILENT_SLEEP="${STUB_SILENT_SLEEP:-0}" \
@@ -92,6 +93,54 @@ if [ "${1:-}" = "session" ] && [ "${2:-}" = "list" ]; then
   exit 0
 fi
 
+# `api` models the two calls session archiving uses:
+#   patch /api/session/<id> --data '{"archived":true|false}'
+#   session.list --param parentID=<id>    (operation form; filters for real)
+if [ "${1:-}" = "api" ]; then
+  shift
+  [ "${1:-}" != "--standalone" ] || shift
+  printf '%s\n' "$*" >>"${STUB_DIR}/opencode-api.args"
+  if [ "${STUB_API_FAIL:-0}" = "1" ]; then
+    echo 'stub api failure' >&2
+    exit 1
+  fi
+  mkdir -p "${STUB_DIR}/sessions"
+  index="${STUB_DIR}/sessions/index.jsonl"
+  [ -f "$index" ] || : >"$index"
+  if [ "${1:-}" = "patch" ]; then
+    sid="${2##*/}"
+    sdata=""
+    prev=""
+    for a in "$@"; do [ "$prev" != "--data" ] || sdata="$a"; prev="$a"; done
+    sval="$(printf '%s' "$sdata" | jq -r 'if has("archived") then .archived else true end' 2>/dev/null || true)"
+    [ -n "$sval" ] || sval=true
+    if jq -e --arg id "$sid" 'select(.id == $id)' "$index" >/dev/null 2>&1; then
+      jq -c --arg id "$sid" --argjson archived "$sval" \
+        'if .id == $id then .archived = $archived else . end' "$index" >"$index.tmp"
+    else
+      jq -c -n --arg id "$sid" --argjson archived "$sval" \
+        '{id: $id, title: "", parentID: null, archived: $archived}' >"$index.tmp"
+      cat "$index" >>"$index.tmp"
+    fi
+    mv "$index.tmp" "$index"
+    exit 0
+  fi
+  if [ "${1:-}" = "session.list" ]; then
+    parent=""
+    prev=""
+    for a in "$@"; do
+      case "$a" in
+        parentID=*) [ "$prev" != "--param" ] || parent="${a#parentID=}" ;;
+      esac
+      prev="$a"
+    done
+    jq -s --arg p "$parent" '{data: [.[] | select(.parentID == $p)], cursor: {previous: null, next: null}}' "$index"
+    exit 0
+  fi
+  echo "stub api: unsupported operation: $*" >&2
+  exit 1
+fi
+
 printf '%s\n' "$*" >>"${STUB_DIR}/opencode.args"
 printf '%s\n' "$PWD" >>"${STUB_DIR}/opencode.pwd"
 
@@ -116,7 +165,7 @@ for a in "$@"; do
   prev="$a"
 done
 mkdir -p "${STUB_DIR}/sessions"
-[ -z "$title" ] || jq -c -n --arg id "$session" --arg t "$title" '{id: $id, title: $t}' >>"${STUB_DIR}/sessions/index.jsonl"
+[ -z "$title" ] || jq -c -n --arg id "$session" --arg t "$title" '{id: $id, title: $t, parentID: null, archived: false}' >>"${STUB_DIR}/sessions/index.jsonl"
 store="$(store_of "$session")"
 # a session created by this run starts empty
 [[ " $* " == *" --session "* ]] || : >"$store"
@@ -1995,6 +2044,192 @@ grep -q -- '--agent workflow-researcher --model task/researchorig' "$stub_dir/op
 grep -q -- '--model conf/now' "$stub_dir/opencode.args" \
   && fail "opencode: bare researcher retry fell back to the configured model: $(cat "$stub_dir/opencode.args")"
 run_delegate "$oc" decide "$research_task" accept --reason "researcher model fixture complete" >/dev/null
+
+# --- session archiving ------------------------------------------------------
+# A finished Task's Session is archived through the API (reversible), never
+# deleted. Archiving is best-effort and must never block settling a Task.
+
+api_arg() { grep -Fq "$1" "$stub_dir/opencode-api.args" 2>/dev/null; }
+
+# verify and decide retry leave the Task open: no archive. accept archives the
+# Session and its child, and records session_archived events.
+: >"$stub_dir/opencode-api.args"
+out="$(STUB_SESSION=ses_arch1 run_delegate "$oc" start "archive probe one")"
+arch1_task="$(task_of "$out")"
+arch1_td="$(taskdir_of "$arch1_task")"
+run_delegate "$oc" wait "$arch1_task" --poll-timeout 30 >/dev/null
+run_delegate "$oc" verify "$arch1_task" -- true >/dev/null
+if api_arg 'patch /api/session/ses_arch1 '; then
+  fail "opencode: verify archived a still-open Task's session"
+fi
+jq -c -n '{id: "ses_arch1_child", title: "child", parentID: "ses_arch1", archived: false}' \
+  >>"$stub_dir/sessions/index.jsonl"
+run_delegate "$oc" decide "$arch1_task" retry --reason "second look" >/dev/null
+if api_arg 'patch /api/session/ses_arch1 '; then
+  fail "opencode: decide retry archived a still-open Task's session"
+fi
+run_delegate "$oc" decide "$arch1_task" accept --reason "looks right" >/dev/null
+api_arg 'patch /api/session/ses_arch1 --data {"archived":true}' \
+  || fail "opencode: accept did not archive the session: $(cat "$stub_dir/opencode-api.args")"
+api_arg 'patch /api/session/ses_arch1_child --data {"archived":true}' \
+  || fail "opencode: accept did not archive the child session: $(cat "$stub_dir/opencode-api.args")"
+jq -s -e '[.[] | select(.id == "ses_arch1_child")][0].archived == true' "$stub_dir/sessions/index.jsonl" >/dev/null \
+  || fail "opencode: child session not marked archived in the index"
+grep -q '"type":"session_archived"' "$arch1_td/events.jsonl" \
+  || fail "opencode: no session_archived event at accept"
+
+# --keep-session at accept keeps the Session visible and persists the choice
+out="$(STUB_SESSION=ses_archkeep run_delegate "$oc" start "archive keep probe")"
+archk_task="$(task_of "$out")"
+archk_td="$(taskdir_of "$archk_task")"
+run_delegate "$oc" wait "$archk_task" --poll-timeout 30 >/dev/null
+: >"$stub_dir/opencode-api.args"
+run_delegate "$oc" decide "$archk_task" accept --keep-session --reason "keep for audit" >/dev/null
+jq -e '.keep_session == true and .state == "accepted"' "$archk_td/task.json" >/dev/null \
+  || fail "opencode: --keep-session at accept was not persisted on a closed Task"
+if api_arg 'patch /api/session/ses_archkeep '; then
+  fail "opencode: --keep-session session archived at accept"
+fi
+
+# plain cancel archives; cancel --keep-task does not (the Task stays open)
+out="$(STUB_SLEEP=30 STUB_SESSION=ses_archct run_delegate "$oc" start "archive cancel probe")"
+archct_task="$(task_of "$out")"
+archct_td="$(taskdir_of "$archct_task")"
+sleep 2
+: >"$stub_dir/opencode-api.args"
+set +e
+run_delegate "$oc" cancel "$archct_task" --keep-task --reason "stalled" >/dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 130 ] || fail "opencode: cancel --keep-task should exit 130, got $code"
+jq -e '.state == "awaiting_supervisor"' "$archct_td/task.json" >/dev/null \
+  || fail "opencode: cancel --keep-task closed the Task"
+if api_arg 'patch /api/session/ses_archct '; then
+  fail "opencode: cancel --keep-task archived a still-open Task's session"
+fi
+set +e
+run_delegate "$oc" cancel "$archct_task" >/dev/null 2>&1
+code=$?
+set -e
+[ "$code" -eq 130 ] || fail "opencode: plain cancel should exit 130, got $code"
+jq -e '.state == "cancelled"' "$archct_td/task.json" >/dev/null \
+  || fail "opencode: plain cancel did not close the Task"
+api_arg 'patch /api/session/ses_archct --data {"archived":true}' \
+  || fail "opencode: plain cancel did not archive the session: $(cat "$stub_dir/opencode-api.args")"
+
+# retry --new-session archives the superseded Session at supersede time
+out="$(STUB_SESSION=ses_archold run_delegate "$oc" start "archive supersede probe")"
+arch4_task="$(task_of "$out")"
+run_delegate "$oc" wait "$arch4_task" --poll-timeout 30 >/dev/null
+: >"$stub_dir/opencode-api.args"
+STUB_SESSION=ses_archnew run_delegate "$oc" retry "$arch4_task" --new-session --reason "session is stuck" "retry in a fresh session" >/dev/null
+run_delegate "$oc" wait "$arch4_task" --poll-timeout 30 >/dev/null
+api_arg 'patch /api/session/ses_archold --data {"archived":true}' \
+  || fail "opencode: --new-session retry did not archive the superseded session: $(cat "$stub_dir/opencode-api.args")"
+if api_arg 'patch /api/session/ses_archnew '; then
+  fail "opencode: fresh retry session archived at launch"
+fi
+arch4_td="$(taskdir_of "$arch4_task")"
+jq -e '.session_id == "ses_archnew"' "$arch4_td/task.json" >/dev/null \
+  || fail "opencode: --new-session retry did not move the Task to the new session"
+
+# resuming an archived Session under a new Task unarchives it; that Task's
+# settle re-archives it
+: >"$stub_dir/opencode-api.args"
+out="$(run_delegate "$oc" resume ses_archold "adopted correction")"
+arch5_task="$(task_of "$out")"
+api_arg 'patch /api/session/ses_archold --data {"archived":false}' \
+  || fail "opencode: adopting an archived session did not unarchive it: $(cat "$stub_dir/opencode-api.args")"
+jq -s -e '[.[] | select(.id == "ses_archold")][0].archived == false' "$stub_dir/sessions/index.jsonl" >/dev/null \
+  || fail "opencode: adopted session still marked archived in the index"
+run_delegate "$oc" wait "$arch5_task" --poll-timeout 30 >/dev/null
+: >"$stub_dir/opencode-api.args"
+run_delegate "$oc" decide "$arch5_task" accept --reason "adopted run done" >/dev/null
+api_arg 'patch /api/session/ses_archold --data {"archived":true}' \
+  || fail "opencode: adopted session not re-archived at settle: $(cat "$stub_dir/opencode-api.args")"
+
+# an explicit retry --resume of a different archived Session unarchives that
+# Session's root only; its children stay archived
+: >"$stub_dir/opencode-api.args"
+run_delegate "$oc" retry "$arch4_task" --resume ses_arch1 --reason "reopen the first session" "continue in ses_arch1" >/dev/null
+run_delegate "$oc" wait "$arch4_task" --poll-timeout 30 >/dev/null
+api_arg 'patch /api/session/ses_arch1 --data {"archived":false}' \
+  || fail "opencode: explicit retry --resume did not unarchive the session: $(cat "$stub_dir/opencode-api.args")"
+jq -s -e '[.[] | select(.id == "ses_arch1_child")][0].archived == true' "$stub_dir/sessions/index.jsonl" >/dev/null \
+  || fail "opencode: adoption unarchived child sessions too (root-only expected)"
+jq -e '.session_id == "ses_arch1"' "$arch4_td/task.json" >/dev/null \
+  || fail "opencode: retry --resume did not move the Task to the resumed session"
+
+# the explicit archive sweep: --dry-run patches nothing and lists finished and
+# superseded Sessions; the real run patches them, respects --keep-session, and
+# is idempotent
+out="$(STUB_SESSION=ses_archsweep run_delegate "$oc" start "archive sweep probe")"
+arch7_task="$(task_of "$out")"
+arch7_td="$(taskdir_of "$arch7_task")"
+run_delegate "$oc" wait "$arch7_task" --poll-timeout 30 >/dev/null
+jq '.state = "accepted"' "$arch7_td/task.json" >"$arch7_td/task.json.tmp"
+mv "$arch7_td/task.json.tmp" "$arch7_td/task.json"
+: >"$stub_dir/opencode-api.args"
+sweep_out="$(run_delegate "$oc" archive --dry-run)"
+grep -q "WOULD ARCHIVE: $arch7_task session ses_archsweep" <<<"$sweep_out" \
+  || fail "opencode: archive --dry-run missed a finished Task's session: $sweep_out"
+grep -q "WOULD ARCHIVE: $arch4_task session ses_archnew" <<<"$sweep_out" \
+  || fail "opencode: archive --dry-run missed a superseded session: $sweep_out"
+if grep -q 'ses_archkeep' <<<"$sweep_out"; then
+  fail "opencode: archive sweep listed a --keep-session session: $sweep_out"
+fi
+if grep -q "WOULD ARCHIVE: $arch1_task session ses_arch1" <<<"$sweep_out"; then
+  fail "opencode: archive sweep listed a session in use by an open Task: $sweep_out"
+fi
+if api_arg 'patch /api/session/'; then
+  fail "opencode: archive --dry-run patched a session"
+fi
+sweep_out="$(run_delegate "$oc" archive 2>/dev/null)"
+grep -qE 'archived [0-9]+ session\(s\); [0-9]+ failed;' <<<"$sweep_out" \
+  || fail "opencode: archive sweep summary missing counts: $sweep_out"
+api_arg 'patch /api/session/ses_archsweep --data {"archived":true}' \
+  || fail "opencode: archive sweep did not patch a finished Task's session: $(cat "$stub_dir/opencode-api.args")"
+if api_arg 'patch /api/session/ses_archkeep '; then
+  fail "opencode: archive sweep patched a --keep-session session"
+fi
+if api_arg 'patch /api/session/ses_arch1 --data {"archived":true}'; then
+  fail "opencode: archive sweep re-archived a session in use by an open Task"
+fi
+if api_arg 'patch /api/session/ses_arch1_child --data {"archived":true}'; then
+  fail "opencode: archive sweep patched descendants of an in-use session"
+fi
+sweep_archold_patches="$(grep -Fc 'patch /api/session/ses_archold --data {"archived":true}' "$stub_dir/opencode-api.args")"
+[ "$sweep_archold_patches" -eq 1 ] \
+  || fail "opencode: archive sweep patched a cross-Task shared session $sweep_archold_patches time(s), expected exactly 1"
+run_delegate "$oc" archive >/dev/null
+run_delegate "$oc" archive --dry-run --json \
+  | jq -e '.dry_run == true and (.roots | type == "array") and (.would_archive >= 1)
+           and ([.roots[] | select(.session_id == "ses_archsweep")] | length == 1)' >/dev/null \
+  || fail "opencode: archive --dry-run --json shape wrong"
+
+# archive failure is best-effort: decide still succeeds, warns, records the
+# failure event, and the sweep retries the patch later
+out="$(STUB_SESSION=ses_archfail run_delegate "$oc" start "archive failure probe")"
+arch8_task="$(task_of "$out")"
+arch8_td="$(taskdir_of "$arch8_task")"
+run_delegate "$oc" wait "$arch8_task" --poll-timeout 30 >/dev/null
+set +e
+msg="$(STUB_API_FAIL=1 run_delegate "$oc" decide "$arch8_task" accept --reason "done anyway" 2>&1)"
+code=$?
+set -e
+[ "$code" -eq 0 ] || fail "opencode: archive failure blocked decide accept (exit $code): $msg"
+jq -e '.state == "accepted"' "$arch8_td/task.json" >/dev/null \
+  || fail "opencode: archive failure left the Task unsettled"
+grep -q 'WARN: could not archive session ses_archfail' <<<"$msg" \
+  || fail "opencode: archive failure not warned: $msg"
+grep -q '"type":"session_archive_failed"' "$arch8_td/events.jsonl" \
+  || fail "opencode: no session_archive_failed event"
+grep -q '"reason":"child_listing_failed"' "$arch8_td/events.jsonl" \
+  || fail "opencode: child-listing failure not surfaced as an event"
+: >"$stub_dir/opencode-api.args"
+run_delegate "$oc" archive >/dev/null
+api_arg 'patch /api/session/ses_archfail --data {"archived":true}' \
+  || fail "opencode: archive sweep did not retry a failed archive: $(cat "$stub_dir/opencode-api.args")"
 
 rm -f "$conf_file"
 

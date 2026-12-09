@@ -13,14 +13,15 @@ opencode-delegate status TASK                   # state + liveness, no blocking
 opencode-delegate wait   TASK [--poll-timeout SECS]
 opencode-delegate wait   --any TASK [TASK...]    # one table for several Tasks
 opencode-delegate verify TASK [--label L] -- CMD ARGS...
-opencode-delegate decide TASK DECISION --reason R
-opencode-delegate cancel TASK [--keep-task]     # stop the running Attempt
+opencode-delegate decide TASK DECISION --reason R [--keep-session]
+opencode-delegate cancel TASK [--keep-task] [--keep-session]  # stop the running Attempt
 opencode-delegate list   [--active] [--limit N]
 opencode-delegate show   TASK                   # task + attempts + verifications + history
 opencode-delegate attempts TASK
 opencode-delegate events TASK
 opencode-delegate logs   TASK [ATTEMPT] [--stream report|request|raw|stderr|progress|result|meta|changed]
 opencode-delegate recover [--reports-only]      # reconcile crashes and restore final reports from saved streams
+opencode-delegate archive [--dry-run]           # archive Sessions of finished Tasks and superseded Sessions
 opencode-delegate policy [off|explicit|auto]
 opencode-delegate config [--json]               # effective config and where each value came from
 opencode-delegate config --repo unset KEY       # drop a key from the repo config
@@ -32,11 +33,13 @@ opencode-delegate route doctor                  # hooks, PATH command, runtime, 
 
 Decisions: `accept` · `retry` · `reject` · `cancel` · `take_over` · `continue_waiting`. `--reason` is required for `retry`, `reject` and `take_over` — the reason is the durable record of why.
 
+Terminal decisions (`accept`, `reject`, `take_over`, plain `cancel`) archive the Task's Session and its descendants through the API patch; the Session stays resumable and exportable by id but leaves the TUI and OpenChamber default lists (`opencode session list` still includes it). `--keep-session` on `decide`/`cancel` skips archiving and persists on the Task record. `retry --new-session` archives the superseded Session immediately; resuming an archived Session under a new Task unarchives it until that Task finishes. `verify`, `retry` and `continue_waiting` archive nothing. `archive [--dry-run]` sweeps finished Tasks and superseded Sessions idempotently; per-Session failures warn, record `session_archive_failed`, and are counted in the sweep summary, which still exits 0.
+
 `status` and `wait` render the worker's parsed report — its verification, question and concerns — rather than the raw text, and cap a fallback report that is really provider JSONL. `--full` prints it verbatim; `--json` is never truncated.
 
 If a completed Task was saved as `no_report` while its final `STATUS:` block is present in `raw.jsonl`, run `recover --reports-only`. It restores the parsed worker result and appends a `result_recovered` event while preserving the supervisor decision and verification. The default `recover` also reconciles interrupted attempts. Recovery is idempotent and leaves an incomplete or ambiguous final stream as `no_report`.
 
-Options: `--model provider/model`, `--cwd DIR`, `--resume SESSION_ID`, `--new-session`, `--reason TEXT`, `--label TEXT`, `--timeout SECS` (default 1800), `--poll-timeout SECS`, `--stall-seconds SECS` (default 300), `--no-stall-return`, `--reports-only` (with `recover`), `--full`, `--save-default`, `--json`, `--repo` (write the repo config instead of the global one), `config [--json]`, `config --repo unset KEY`.
+Options: `--model provider/model`, `--cwd DIR`, `--resume SESSION_ID`, `--new-session`, `--reason TEXT`, `--label TEXT`, `--timeout SECS` (default 1800), `--poll-timeout SECS`, `--stall-seconds SECS` (default 300), `--no-stall-return`, `--reports-only` (with `recover`), `--keep-session` (with `decide`/`cancel`), `--dry-run` (with `archive`), `--full`, `--save-default`, `--json`, `--repo` (write the repo config instead of the global one), `config [--json]`, `config --repo unset KEY`.
 
 Exit codes: `0` finished · `1` verification failed · `2` usage/config or verification-execution error · `3` still running · `4` incomplete turn, resume the session · `5` still running but stalled · `124` timeout · `127` missing or unsupported CLI (OpenCode older than 2.x) · `130` cancelled.
 
