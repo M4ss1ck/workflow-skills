@@ -142,7 +142,7 @@ delegate → wait → interpret the worker outcome → verify independently
    opencode-delegate decide TASK take_over --reason "two failed resumes; finishing in-context"
    ```
 
-   `retry` reuses the session by default (`--new-session` to abandon it). After two failed corrections, take over in-context.
+   `retry` reuses the session by default (`--new-session` to abandon it), and it keeps the Task's model: a bare `retry` never falls back to the currently configured worker model. Pass `--model` on the retry itself to run that attempt on a different model; the new model then becomes the Task's model for later retries. After two failed corrections, take over in-context.
 
 ### When the worker is BLOCKED
 

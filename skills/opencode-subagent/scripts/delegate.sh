@@ -34,7 +34,9 @@
 # Options:
 #   --role worker|researcher worker edits code (default); researcher is read-only
 #                            with web access, for research and review
-#   --model provider/model   worker model (overrides the configured one)
+#   --model provider/model   worker model (overrides the configured one; on
+#                            retry, a bare retry keeps the Task's model and an
+#                            explicit --model replaces it for later retries)
 #   --cwd DIR                working tree for the worker
 #   --resume SESSION_ID      continue a session (start/run)
 #   --new-session            retry without reusing the Task's OpenCode session
@@ -1423,6 +1425,17 @@ do_retry() {
     || die "task $task_id runs the $task_role_name role; start a new task for --role $role_flag"
   set_role "$task_role_name"
 
+  # The flag as given, before any default fills $model in: a bare retry keeps
+  # the Task's model instead of whatever the config says now, and an explicit
+  # --model overrides it (and is persisted below, so later retries keep the
+  # new model). --save-default still requires the flag itself, never the
+  # inherited model.
+  local model_flag="$model" task_model
+  [ "$save_default" -eq 0 ] || [ -n "$model_flag" ] || die "--save-default requires --model"
+  task_model="$(json_read "$task_dir/task.json" '.model // ""')"
+  [ "$task_model" != "null" ] || task_model=""
+  if [ -z "$model_flag" ] && [ -n "$task_model" ]; then model="$task_model"; fi
+
   preflight
 
   local prev index session adir
@@ -1443,6 +1456,16 @@ do_retry() {
 
   if [ "$skip_decision" -eq 0 ]; then
     record_decision "$task_dir" retry "$reason" "$prev"
+  fi
+
+  # An explicit --model on this retry becomes the Task's model, so a later
+  # bare retry inherits it rather than the model the Task started with.
+  if [ -n "$model_flag" ]; then
+    task_model="$(json_read "$task_dir/task.json" '.model // ""')"
+    [ "$task_model" != "null" ] || task_model=""
+    if [ "$task_model" != "$model" ]; then
+      task_update "$task_dir" '.model = $model' --arg model "$model"
+    fi
   fi
 
   adir="$(attempt_create "$task_dir" "$index" retry "$prev" "$session" "$reason" "$spec")"
