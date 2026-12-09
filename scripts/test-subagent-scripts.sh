@@ -1910,6 +1910,92 @@ grep -q -- '--model repo/retry-model' "$stub_dir/opencode.args" \
   || fail "opencode: a retry from another directory lost the Task's repo config: $(cat "$stub_dir/opencode.args")"
 run_delegate "$oc" decide "$retry_task" accept --reason "repo retry fixture" >/dev/null
 
+# A bare retry keeps the Task's model, not the model configured now; an
+# explicit --model on the retry replaces it and sticks for later retries.
+echo 'OPENCODE_SUBAGENT_MODEL=conf/now' >"$conf_file"
+: >"$stub_dir/opencode.args"
+inherit_task="$(run_delegate "$oc" start --json --model task/original "model task" | jq -r .task_id)"
+grep -q -- '--model task/original' "$stub_dir/opencode.args" \
+  || fail "opencode: launch did not use the explicit model: $(cat "$stub_dir/opencode.args")"
+run_delegate "$oc" wait "$inherit_task" --poll-timeout 30 >/dev/null
+: >"$stub_dir/opencode.args"
+run_delegate "$oc" retry "$inherit_task" --reason "bare retry one" "again" >/dev/null
+run_delegate "$oc" wait "$inherit_task" --poll-timeout 30 >/dev/null
+grep -q -- '--model task/original' "$stub_dir/opencode.args" \
+  || fail "opencode: bare retry did not keep the Task's model: $(cat "$stub_dir/opencode.args")"
+grep -q -- '--model conf/now' "$stub_dir/opencode.args" \
+  && fail "opencode: bare retry fell back to the configured model: $(cat "$stub_dir/opencode.args")"
+jq -e '.model == "task/original"' "$(taskdir_of "$inherit_task")/task.json" >/dev/null \
+  || fail "opencode: bare retry rewrote the Task's model"
+
+# With no configured model at all, a bare retry still runs the Task's model
+rm -f "$conf_file"
+: >"$stub_dir/opencode.args"
+run_delegate "$oc" retry "$inherit_task" --reason "bare retry, no conf" "again" >/dev/null
+run_delegate "$oc" wait "$inherit_task" --poll-timeout 30 >/dev/null
+grep -q -- '--model task/original' "$stub_dir/opencode.args" \
+  || fail "opencode: bare retry without a configured model lost the Task's model: $(cat "$stub_dir/opencode.args")"
+echo 'OPENCODE_SUBAGENT_MODEL=conf/now' >"$conf_file"
+
+# --save-default on a retry still requires an explicit --model, never the
+# inherited one, and leaves the conf untouched
+set +e
+msg="$(run_delegate "$oc" retry "$inherit_task" --save-default --reason "no flag" "again" 2>&1)"
+code=$?
+set -e
+[ "$code" -eq 2 ] || fail "opencode: retry --save-default without --model should exit 2, got $code"
+grep -q <<<"$msg" -- '--save-default requires --model' || fail "opencode: retry --save-default error unclear: $msg"
+grep -qx 'OPENCODE_SUBAGENT_MODEL=conf/now' "$conf_file" \
+  || fail "opencode: retry --save-default without --model rewrote the conf: $(cat "$conf_file")"
+
+# An explicit --model on the retry wins, becomes the Task's model, and a
+# later bare retry inherits the override, not the original model
+: >"$stub_dir/opencode.args"
+run_delegate "$oc" retry "$inherit_task" --model task/override --reason "explicit override" "again" >/dev/null
+run_delegate "$oc" wait "$inherit_task" --poll-timeout 30 >/dev/null
+grep -q -- '--model task/override' "$stub_dir/opencode.args" \
+  || fail "opencode: explicit retry --model did not win: $(cat "$stub_dir/opencode.args")"
+jq -e '.model == "task/override"' "$(taskdir_of "$inherit_task")/task.json" >/dev/null \
+  || fail "opencode: explicit retry --model was not persisted on the Task"
+: >"$stub_dir/opencode.args"
+run_delegate "$oc" retry "$inherit_task" --reason "bare retry after override" "again" >/dev/null
+run_delegate "$oc" wait "$inherit_task" --poll-timeout 30 >/dev/null
+grep -q -- '--model task/override' "$stub_dir/opencode.args" \
+  || fail "opencode: bare retry after an explicit override did not keep it: $(cat "$stub_dir/opencode.args")"
+run_delegate "$oc" decide "$inherit_task" accept --reason "model inheritance fixture complete" >/dev/null
+
+# resume by session id lands on the same Task through retry, so it keeps
+# that Task's model too instead of the configured one
+: >"$stub_dir/opencode.args"
+resume_task="$(STUB_SESSION=ses_inherit_model run_delegate "$oc" start --json --model task/resumeorig "resume model task" | jq -r .task_id)"
+run_delegate "$oc" wait "$resume_task" --poll-timeout 30 >/dev/null
+grep -q -- '--model task/resumeorig' "$stub_dir/opencode.args" \
+  || fail "opencode: resume fixture launch did not use the explicit model: $(cat "$stub_dir/opencode.args")"
+: >"$stub_dir/opencode.args"
+STUB_SESSION=ses_inherit_model run_delegate "$oc" resume ses_inherit_model "again" >/dev/null
+run_delegate "$oc" wait "$resume_task" --poll-timeout 30 >/dev/null
+grep -q -- '--model task/resumeorig' "$stub_dir/opencode.args" \
+  || fail "opencode: resume to an existing Task did not keep its model: $(cat "$stub_dir/opencode.args")"
+grep -q -- '--model conf/now' "$stub_dir/opencode.args" \
+  && fail "opencode: resume fell back to the configured model: $(cat "$stub_dir/opencode.args")"
+run_delegate "$oc" decide "$resume_task" accept --reason "resume model fixture complete" >/dev/null
+
+# The same inheritance holds for a researcher Task: a bare retry keeps the
+# model recorded on the Task, not the researcher or worker conf model
+: >"$stub_dir/opencode.args"
+research_task="$(run_delegate "$oc" start --json --role researcher --model task/researchorig "research model task" | jq -r .task_id)"
+run_delegate "$oc" wait "$research_task" --poll-timeout 30 >/dev/null
+grep -q -- '--agent workflow-researcher --model task/researchorig' "$stub_dir/opencode.args" \
+  || fail "opencode: researcher launch did not use the explicit model: $(cat "$stub_dir/opencode.args")"
+: >"$stub_dir/opencode.args"
+run_delegate "$oc" retry "$research_task" --reason "bare researcher retry" "again" >/dev/null
+run_delegate "$oc" wait "$research_task" --poll-timeout 30 >/dev/null
+grep -q -- '--agent workflow-researcher --model task/researchorig' "$stub_dir/opencode.args" \
+  || fail "opencode: bare researcher retry did not keep the Task's model: $(cat "$stub_dir/opencode.args")"
+grep -q -- '--model conf/now' "$stub_dir/opencode.args" \
+  && fail "opencode: bare researcher retry fell back to the configured model: $(cat "$stub_dir/opencode.args")"
+run_delegate "$oc" decide "$research_task" accept --reason "researcher model fixture complete" >/dev/null
+
 rm -f "$conf_file"
 
 echo "Subagent script tests passed."
