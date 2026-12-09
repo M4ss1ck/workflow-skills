@@ -308,6 +308,7 @@ task_create() {
       current_attempt: null,
       attempt_count: 0,
       session_id: null,
+      keep_session: false,
       outcome: {
         transport: "not_started",
         worker: "pending",

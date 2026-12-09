@@ -7,14 +7,17 @@
 #   delegate.sh run    [opts] "<task>"          launch and block until it ends
 #   delegate.sh retry  TASK --reason R "<fix>"  new Attempt, same session by default
 #   delegate.sh resume SESSION_ID "<fix>"       new Attempt on whatever Task owns SESSION_ID
-#   delegate.sh cancel TASK [--keep-task]       stop the running Attempt
+#   delegate.sh cancel TASK [--keep-task] [--keep-session]
+#                                              stop the running Attempt; plain cancel also archives its Session
 #
 # Supervising:
 #   delegate.sh status TASK                     current state, no blocking
 #   delegate.sh wait   TASK [--poll-timeout S]
 #   delegate.sh wait   --any TASK [TASK...]      table; 0 if any is terminal, 3 if none
 #   delegate.sh verify TASK [--label L] -- CMD  run + record independent verification
-#   delegate.sh decide TASK DECISION --reason R accept|retry|reject|cancel|take_over|continue_waiting
+#   delegate.sh decide TASK DECISION --reason R [--keep-session]
+#                            accept|retry|reject|cancel|take_over|continue_waiting
+#                            terminal decisions archive the Session unless --keep-session
 #
 # Inspecting:
 #   delegate.sh list [--active] [--limit N]     recent Tasks
@@ -23,6 +26,7 @@
 #   delegate.sh events TASK
 #   delegate.sh logs TASK [ATTEMPT] [--stream report|request|raw|stderr|progress|result|meta|changed]
 #   delegate.sh recover [--reports-only]        reconcile crashes and restore saved final reports
+#   delegate.sh archive [--dry-run]             archive Sessions of finished Tasks and superseded Sessions
 #   delegate.sh policy [off|explicit|auto] [--repo]
 #   delegate.sh config [--json]                 effective config for this cwd + where it came from
 #   delegate.sh config --repo unset KEY         drop a key from the repo config
@@ -39,7 +43,8 @@
 #                            explicit --model replaces it for later retries)
 #   --cwd DIR                working tree for the worker
 #   --resume SESSION_ID      continue a session (start/run)
-#   --new-session            retry without reusing the Task's OpenCode session
+#   --new-session            retry without reusing the Task's OpenCode session (the old one is archived)
+#   --keep-session           decide/cancel: keep the Session visible instead of archiving it at finish
 #   --reason TEXT            why the supervisor is doing this (required: retry/reject/take_over)
 #   --label TEXT             name a verification run
 #   --timeout SECS           hard kill after SECS (default 1800)
@@ -51,6 +56,7 @@
 #                            instead of the global one
 #   --full                   print the worker report in full, untruncated
 #   --reports-only           recover saved final reports without crash reconciliation
+#   --dry-run                archive: list Sessions that would be archived, patch none
 #   --json                   machine-readable output
 #
 # Exit codes: 0 finished  1 verification failed  2 usage/config  3 still running
@@ -129,6 +135,8 @@ new_session=0
 only_active=0
 limit=20
 keep_task=0
+keep_session=0
+dry_run=0
 reports_only=0
 skip_decision=0
 task_id=""
@@ -173,7 +181,7 @@ die() { echo "ERROR: $1" >&2; exit "${2:-2}"; }
 
 op=""
 case "${1:-}" in
-  start|run|retry|resume|status|wait|cancel|verify|decide|list|show|attempts|events|logs|recover|policy|config)
+  start|run|retry|resume|status|wait|cancel|verify|decide|list|show|attempts|events|logs|recover|archive|policy|config)
     op="$1"; shift ;;
   help) usage; exit 0 ;;
 esac
@@ -201,6 +209,8 @@ while [ "$#" -gt 0 ]; do
     --active)       only_active=1 ;;
     --all)          only_active=0 ;;
     --keep-task)    keep_task=1 ;;
+    --keep-session) keep_session=1 ;;
+    --dry-run)      dry_run=1 ;;
     --reports-only) reports_only=1 ;;
     --json)         json_out=1 ;;
     --__run)        shift; runner_attemptdir="${1:?internal flag requires an attempt dir}" ;;
@@ -542,6 +552,128 @@ provider_session_by_title() {
 
 provider_export() {
   opencode session export --standalone "$1" 2>/dev/null
+}
+
+# ------------------------------------------------------- session archiving
+# A finished Task's Session leaves the default lists in the TUI and in
+# OpenChamber but stays resumable and exportable by id: archive is a reversible
+# flag patched through the API, never a delete. There is no `session archive`
+# CLI subcommand on 2.x yet, so the patch goes through `opencode api`. Patch
+# and unpatch use the method+path form (verified on 2.4.6). Child listing must
+# use the operation-id form: the method+path form ignores --param parentID and
+# returns every session. Core archive does not cascade to child sessions, so
+# descendants are patched one by one.
+#
+# Every archive call is best-effort: settling a Task must never fail because
+# of list hygiene. Failures warn on stderr and record an event; the explicit
+# `archive` operation retries them later.
+
+provider_set_archived() {
+  local id="$1" value="$2"
+  case "$id" in
+    ''|*[!A-Za-z0-9_-]*) return 1 ;;
+  esac
+  opencode api --standalone patch "/api/session/$id" --data "{\"archived\":$value}" >/dev/null 2>/dev/null
+}
+
+provider_child_sessions() {
+  local out
+  out="$(opencode api --standalone session.list --param "parentID=$1" 2>/dev/null)" || return 1
+  printf '%s' "$out" | jq -r '.data[]? | .id? // empty' 2>/dev/null || true
+}
+
+session_listing_failures=""
+session_tree_result=()
+session_archive_ok=0
+session_archive_fail=0
+
+# Fill session_tree_result with ROOT plus every descendant, breadth-first,
+# each id once. Ids whose child listing failed land in
+# session_listing_failures (one per line) so the caller can surface them
+# instead of mistaking failure for "no children". Populating a global array
+# rather than stdout keeps both results in the caller's shell: a command
+# substitution would run this in a subshell and discard the failures list.
+session_tree_ids() {
+  local root="$1" id child seen=" " children=""
+  local queue=("$root")
+  session_tree_result=()
+  session_listing_failures=""
+  while [ "${#queue[@]}" -gt 0 ]; do
+    id="${queue[0]}"
+    queue=("${queue[@]:1}")
+    case "$seen" in *" $id "*) continue ;; esac
+    seen="$seen$id "
+    session_tree_result+=("$id")
+    children="$(provider_child_sessions "$id")" \
+      || session_listing_failures="$session_listing_failures"$'\n'"$id"
+    while IFS= read -r child; do
+      [ -n "$child" ] || continue
+      case "$seen" in *" $child "*) ;; *) queue+=("$child") ;; esac
+    done <<<"$children"
+  done
+}
+
+# Patch one Session (and, unless TREE=0, its descendants) to the archived
+# state VALUE, recording an event per Session and counting outcomes in
+# session_archive_ok/session_archive_fail. Returns non-zero if anything failed,
+# including a child listing that could not be read.
+set_session_archived() {
+  local dir="$1" root="$2" value="$3" tree="${4:-1}"
+  local id failed_id rc=0 event_type verb
+  session_listing_failures=""
+  if [ "$value" = true ]; then event_type=session_archived; verb=archive
+  else event_type=session_unarchived; verb=unarchive; fi
+  if [ "$tree" = 1 ]; then session_tree_ids "$root"; else session_tree_result=("$root"); fi
+  for id in "${session_tree_result[@]+"${session_tree_result[@]}"}"; do
+    if provider_set_archived "$id" "$value"; then
+      session_archive_ok=$((session_archive_ok + 1))
+      event_append "$dir" "$event_type" \
+        "$(jq -c -n --arg session_id "$id" --arg root_session_id "$root" \
+          '{session_id: $session_id, root_session_id: $root_session_id}')"
+    else
+      rc=1
+      session_archive_fail=$((session_archive_fail + 1))
+      echo "WARN: could not $verb session $id" >&2
+      event_append "$dir" session_archive_failed \
+        "$(jq -c -n --arg session_id "$id" --arg root_session_id "$root" --argjson archived "$value" \
+          '{session_id: $session_id, root_session_id: $root_session_id, archived: $archived}')"
+    fi
+  done
+  while IFS= read -r failed_id; do
+    [ -n "$failed_id" ] || continue
+    rc=1
+    session_archive_fail=$((session_archive_fail + 1))
+    echo "WARN: could not list child sessions of $failed_id; descendants may stay visible" >&2
+    event_append "$dir" session_archive_failed \
+      "$(jq -c -n --arg session_id "$failed_id" --arg root_session_id "$root" --argjson archived "$value" \
+        '{session_id: $session_id, root_session_id: $root_session_id, archived: $archived, reason: "child_listing_failed"}')"
+  done <<<"$session_listing_failures"
+  return $rc
+}
+
+# Every Session id a Task has used: the current one plus each Attempt result's.
+task_session_ids() {
+  local dir="$1" f
+  {
+    json_read "$dir/task.json" '.session_id // ""' 2>/dev/null || true
+    for f in "$dir"/attempts/*/result.json; do
+      [ -f "$f" ] || continue
+      jq -r '.session_id // ""' "$f" 2>/dev/null || true
+    done
+  } | awk 'NF && !seen[$0]++'
+}
+
+# Archive every Session of a finished Task, unless the supervisor kept them
+# visible with --keep-session. Callers do not hold the Task lock here.
+archive_finished_task_sessions() {
+  local dir="$1" id rc=0 ids
+  [ "$(json_read "$dir/task.json" '.keep_session // false')" = "true" ] && return 0
+  ids="$(task_session_ids "$dir")"
+  while IFS= read -r id; do
+    [ -n "$id" ] || continue
+    set_session_archived "$dir" "$id" true || rc=1
+  done <<<"$ids"
+  return $rc
 }
 
 # The assistant message ids a session already holds, so a resumed attempt can
@@ -1170,10 +1302,14 @@ do_cancel() {
       '.state = "cancelled" | .outcome.supervisor = "cancelled" | .recommended_action = "none"
        | .disposition = {decision: "cancel", reason: $reason, at: $_now}' \
       --arg reason "${reason:-cancelled by the supervisor}"
+    if [ "$keep_session" -eq 1 ]; then task_update "$task_dir" '.keep_session = true'; fi
     event_append "$task_dir" task_cancelled \
       "$(jq -c -n --arg reason "${reason:-cancelled by the supervisor}" '{reason: $reason}')"
   fi
   lock_release
+  if [ "$keep_task" -eq 0 ]; then
+    archive_finished_task_sessions "$task_dir" || true
+  fi
   emit_status
 }
 
@@ -1412,6 +1548,11 @@ do_launch() {
   attempt_register "$task_dir" attempt_001
   spawn_attempt "$adir"
   lock_release
+  # A Session resumed into a brand-new Task is in use again: unarchive it so it
+  # stays visible while the new Task runs. Its settle re-archives it.
+  if [ -n "$resume" ]; then
+    set_session_archived "$task_dir" "$resume" false 0 || true
+  fi
 }
 
 do_retry() {
@@ -1438,7 +1579,7 @@ do_retry() {
 
   preflight
 
-  local prev index session adir
+  local prev index session adir prev_session explicit_resume superseded
   lock_acquire "$task_dir"
   ! task_is_terminal "$task_dir" \
     || die "task $task_id is $(task_state "$task_dir"); it cannot be retried"
@@ -1450,9 +1591,13 @@ do_retry() {
   resolve_cwd
   session="$(json_read "$task_dir/task.json" '.session_id // ""')"
   [ "$session" != "null" ] || session=""
+  prev_session="$session"
+  explicit_resume="$resume"
   if [ "$new_session" -eq 1 ]; then session=""; fi
   if [ -n "$resume" ]; then session="$resume"; fi
   resume="$session"
+  superseded=""
+  if [ -n "$prev_session" ] && [ "$session" != "$prev_session" ]; then superseded="$prev_session"; fi
 
   if [ "$skip_decision" -eq 0 ]; then
     record_decision "$task_dir" retry "$reason" "$prev"
@@ -1472,6 +1617,15 @@ do_retry() {
   attempt_register "$task_dir" "$(attempt_id_for "$index")"
   spawn_attempt "$adir"
   lock_release
+  # The superseded Session's purpose ended with the decision to replace it, so
+  # archive it now instead of leaving it listed for the Task's remaining life.
+  if [ -n "$superseded" ]; then
+    set_session_archived "$task_dir" "$superseded" true || true
+  fi
+  # A different Session explicitly resumed into this Task is in use again.
+  if [ -n "$explicit_resume" ] && [ "$explicit_resume" != "$prev_session" ]; then
+    set_session_archived "$task_dir" "$explicit_resume" false 0 || true
+  fi
 }
 
 # The legacy entrypoint: resume by session id. Reattach to whatever Task owns
@@ -1710,11 +1864,90 @@ do_decide() {
     continue_waiting)
       task_update "$task_dir" '.outcome.supervisor = "continue_waiting"' ;;
   esac
+  case "$decision" in
+    accept|reject|take_over)
+      if [ "$keep_session" -eq 1 ]; then task_update "$task_dir" '.keep_session = true'; fi ;;
+  esac
   lock_release
+  case "$decision" in
+    accept|reject|take_over) archive_finished_task_sessions "$task_dir" || true ;;
+  esac
   emit_status
 }
 
 # ------------------------------------------------------------------ inspection
+
+# Explicit retroactive sweep: archive the Sessions of every finished Task and
+# every Superseded Session of a still-open Task. Idempotent. --dry-run lists
+# the root Sessions it would patch and patches nothing. Per-Session failures
+# (for example a Session deleted by hand) are counted in the summary; the
+# sweep itself still exits 0, since a stale Session must not fail every run.
+# A Session currently owned by an open Task is never swept, even when a
+# finished Task's history still names it after adoption.
+do_archive() {
+  local d dir tid state current keep id kept=0 would=0 live_ids=" " seen_ids=" " ids="" roots=""
+  session_archive_ok=0
+  session_archive_fail=0
+  for d in "$state_root"/task_*/; do
+    [ -f "${d}task.json" ] || continue
+    dir="${d%/}"
+    case "$(task_state "$dir")" in
+      accepted|rejected|cancelled|taken_over) continue ;;
+    esac
+    current="$(json_read "$dir/task.json" '.session_id // ""')"
+    if [ -n "$current" ] && [ "$current" != "null" ]; then live_ids="$live_ids$current "; fi
+  done
+  for d in "$state_root"/task_*/; do
+    [ -f "${d}task.json" ] || continue
+    dir="${d%/}"
+    tid="$(basename "$dir")"
+    state="$(task_state "$dir")"
+    current="$(json_read "$dir/task.json" '.session_id // ""')"
+    [ "$current" != "null" ] || current=""
+    keep="$(json_read "$dir/task.json" '.keep_session // false')"
+    case "$state" in
+      accepted|rejected|cancelled|taken_over)
+        if [ "$keep" = "true" ]; then kept=$((kept + 1)); continue; fi
+        ;;
+    esac
+    ids="$(task_session_ids "$dir")"
+    while IFS= read -r id; do
+      [ -n "$id" ] || continue
+      case "$state" in
+        accepted|rejected|cancelled|taken_over) ;;
+        *) [ "$id" != "$current" ] || continue ;;
+      esac
+      case "$live_ids" in *" $id "*) continue ;; esac
+      case "$seen_ids" in *" $id "*) continue ;; esac
+      seen_ids="$seen_ids$id "
+      roots+="$tid $id"$'\n'
+      if [ "$dry_run" -eq 1 ]; then
+        would=$((would + 1))
+        if [ "$json_out" -eq 0 ]; then echo "WOULD ARCHIVE: $tid session $id"; fi
+      else
+        set_session_archived "$dir" "$id" true || true
+      fi
+    done <<<"$ids"
+  done
+  if [ "$json_out" -eq 1 ]; then
+    printf '%s' "$roots" | jq -R -s \
+      --argjson dry "$([ "$dry_run" -eq 1 ] && echo true || echo false)" \
+      --argjson archived "$session_archive_ok" \
+      --argjson failed "$session_archive_fail" \
+      --argjson would "$would" \
+      --argjson kept "$kept" \
+      '{dry_run: $dry,
+        roots: [split("\n") | .[] | select(length > 0) | split(" ") | {task_id: .[0], session_id: .[1]}],
+        archived_sessions: $archived, failed_sessions: $failed,
+        would_archive: $would, kept_tasks: $kept}'
+    return 0
+  fi
+  if [ "$dry_run" -eq 1 ]; then
+    echo "dry-run: $would session(s) would be archived; $kept finished Task(s) kept visible by --keep-session"
+  else
+    echo "archived $session_archive_ok session(s); $session_archive_fail failed; $kept finished Task(s) kept visible by --keep-session"
+  fi
+}
 
 do_list() {
   note_awaiting_tasks
@@ -1983,6 +2216,7 @@ case "$op" in
   events)   do_events ;;
   logs)     do_logs ;;
   recover)  do_recover ;;
+  archive)  do_archive ;;
   policy)   do_policy ;;
   config)   do_config ;;
   *)        die "unknown operation: $op" ;;

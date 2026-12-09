@@ -26,7 +26,8 @@ task.json          current state, replaced atomically
 events.jsonl       append-only history (task_created, attempt_started, session_discovered,
                    worker_done, worker_blocked, attempt_incomplete/timeout/failed/cancelled,
                    attempt_stale, verification_started/passed/failed, supervisor_decision,
-                   task_accepted/rejected/cancelled, supervisor_takeover, task_reconciled)
+                   task_accepted/rejected/cancelled, supervisor_takeover, task_reconciled,
+                   session_archived/unarchived, session_archive_failed)
 verifications/     ver_NNN.json + captured stdout/stderr
 attempts/attempt_NNN/
   request.md       the exact text sent to the worker
@@ -40,4 +41,4 @@ On Linux, each persisted process identity includes the kernel boot ID and `/proc
 
 `task.json` is authoritative for current state. `events.jsonl` is the append-only audit history, not a state-replay log. While holding the per-Task lock, a command atomically replaces `task.json` first and then appends the corresponding event. A crash in that narrow gap can leave current state newer than the history; `recover` reconciles attempt completion idempotently without duplicating terminal events. Event sequence numbers are unique and gap-free for the events that were durably appended.
 
-Jobs are detached and survive your session. Retention is configurable in `subagents.conf`: terminal Task history is kept for `OPENCODE_SUBAGENT_RETENTION_DAYS` (default 90), while its bulky provider streams (`raw.jsonl`, `provider-progress.json`, `provider-baseline.json`, git snapshots) are dropped after `OPENCODE_SUBAGENT_RAW_RETENTION_DAYS` (default 7). Active and unresolved Tasks are never pruned. Pruning runs on launch and does not inspect or remove sibling Claude/Codex state.
+Jobs are detached and survive your session. Retention is configurable in `subagents.conf`: terminal Task history is kept for `OPENCODE_SUBAGENT_RETENTION_DAYS` (default 90), while its bulky provider streams (`raw.jsonl`, `provider-progress.json`, `provider-baseline.json`, git snapshots) are dropped after `OPENCODE_SUBAGENT_RAW_RETENTION_DAYS` (default 7). Active and unresolved Tasks are never pruned. Pruning runs on launch and does not inspect or remove sibling Claude/Codex state. Pruning never touches OpenCode Sessions: finished Tasks' Sessions are archived at settle time and by the `archive` sweep, independently of local-state retention.

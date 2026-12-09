@@ -37,6 +37,30 @@ _Avoid_: Local config, project config
 **Effective config**:
 The settings actually in force for a given working directory after the repo config is layered over the global config, each value traceable to where it came from.
 
+**Task**:
+One unit of delegated work given to a worker or researcher, ending in a supervisor decision.
+_Avoid_: Job, ticket
+
+**Attempt**:
+One run of a Task, from launch or retry until the worker reports back.
+_Avoid_: Run, try
+
+**Session**:
+The OpenCode conversation carrying a Task's Attempts, normally one Session shared across all Attempts of that Task.
+_Avoid_: Conversation, chat
+
+**Finished Task**:
+A Task whose supervisor decision is final, so the Task takes no further Attempts.
+_Avoid_: Settled Task, closed Task, done Task
+
+**Superseded Session**:
+A Session replaced as a Task's current Session when a retry starts a new Session.
+_Avoid_: Orphaned Session, abandoned Session
+
+**Archived Session**:
+A Session hidden from the default session lists but kept, still resumable and exportable by id.
+_Avoid_: Deleted Session, closed Session
+
 ## Compare
 
 **Comparison**:
