@@ -826,6 +826,58 @@ fail_linked_move() {
   fi
 }
 
+# ---------------------------------------------------- stopping linked workers
+# Killing the client does not always end a linked worker's turn: the turn runs
+# in the shared service. So every stop of a linked Task (cancel, hard timeout,
+# a runner found dead) also asks the service to interrupt the Session.
+# Best-effort: `false` is a normal answer (nothing was running), and a failure
+# warns on stderr and records an event but never changes the stop's outcome.
+# Standalone Tasks never call it.
+
+# provider_interrupt_session SID -> prints true|false, or fails.
+provider_interrupt_session() {
+  local out got
+  valid_session_id "$1" || return 1
+  out="$(opencode api session.interrupt --param "sessionID=$1" 2>/dev/null)" || return 1
+  got="$(printf '%s' "$out" | jq -r 'if type == "object" and has("data") then .data else . end | if type == "object" then .interrupted else . end
+    | if type == "boolean" then tostring else empty end' 2>/dev/null)"
+  case "$got" in true|false) echo "$got" ;; *) return 1 ;; esac
+}
+
+# interrupt_linked_session TASKDIR SID REASON. Safe with or without the lock.
+interrupt_linked_session() {
+  local dir="$1" sid="$2" reason="$3" got
+  task_linked "$dir" && [ -n "$sid" ] && [ "$sid" != "null" ] || return 0
+  if got="$(provider_interrupt_session "$sid")"; then
+    event_append "$dir" session_interrupted \
+      "$(jq -c -n --arg s "$sid" --argjson i "$got" --arg r "$reason" '{session_id: $s, interrupted: $i, reason: $r}')" || true
+  else
+    echo "WARNING: could not interrupt linked session $sid on the OpenCode service ($reason); it may still be running" >&2
+    event_append "$dir" session_interrupt_failed \
+      "$(jq -c -n --arg s "$sid" --arg r "$reason" '{session_id: $s, reason: $r}')" || true
+  fi
+  return 0
+}
+
+# A connection failure in a linked client's stderr: the service went away.
+service_lost_in() {
+  grep -qiE 'unable to connect|ECONNREFUSED|ECONNRESET|socket hang up|connection (refused|reset)|fetch failed' "$1" 2>/dev/null
+}
+
+# Called by reconcile_task (under the Task lock) for an Attempt whose runner is
+# gone without a result. Prints CLASS|ACTION.
+linked_attempt_lost() {
+  local dir="$1" sid
+  if ! task_linked "$dir"; then echo "interrupted|inspect_diff"; return 0; fi
+  sid="$(json_read "$dir/task.json" '.session_id // ""')"
+  if [ -z "$sid" ] || [ "$(probe_service "$sid")" != "found" ]; then
+    echo "service_unavailable|retry_new_session"; return 0
+  fi
+  # The service outlived the runner: its turn may still be editing.
+  interrupt_linked_session "$dir" "$sid" recover
+  echo "interrupted|inspect_diff"
+}
+
 # ------------------------------------------------------- session archiving
 # A finished Task's Session leaves the default lists in the TUI and in
 # OpenChamber but stays resumable and exportable by id: archive is a reversible
@@ -1136,11 +1188,12 @@ do_run() {
   local baseline="$dir/provider-baseline.json" export_file="$dir/provider-export.json.tmp"
   local baseline_ready=0 runner_pid="" provider_complete=0 exit_code announced_session=0
   local work_ok=1 raw_size last_size=-1 tick=0
-  local transport worker class action session_title
+  local transport worker class action session_title linked=0 service_lost=0
   session_title="$agent_name $(basename "$tdir")/$attempt"
   printf '%s\n' "${BASHPID:-$$}" >"$dir/pid"
   persist_process_identity "$dir/process.json" "${BASHPID:-$$}"
   use_task_server "$tdir"
+  if task_linked "$tdir"; then linked=1; fi
 
   stop_provider() {
     local i
@@ -1220,6 +1273,17 @@ do_run() {
     # and otherwise every sixth poll: often enough to catch a final answer
     # whose CLI never exits, cheap enough to leave running for half an hour.
     while kill -0 "$runner_pid" 2>/dev/null; do
+      # A linked worker lives in the shared service: if the service dies, the
+      # Attempt ends now as infrastructure instead of waiting for a stall.
+      if [ "$linked" -eq 1 ] && [ -n "$session" ] \
+        && [ "$(probe_service "$session")" = "unreachable" ]; then
+        service_lost=1
+        kill -TERM -- "-$runner_pid" 2>/dev/null || kill -TERM "$runner_pid" 2>/dev/null || true
+        sleep 0.5
+        kill -KILL -- "-$runner_pid" 2>/dev/null || true
+        wait "$runner_pid" 2>/dev/null
+        break
+      fi
       if [ -z "$session" ]; then
         session="$(stream_session "$dir/raw.jsonl")"
         [ -n "$session" ] || session="$(provider_session_by_title "$session_title")"
@@ -1249,6 +1313,8 @@ do_run() {
 
     if [ "$provider_complete" -eq 1 ]; then
       exit_code=0
+    elif [ "$service_lost" -eq 1 ]; then
+      exit_code=1
     else
       wait "$runner_pid"
       exit_code=$?
@@ -1339,6 +1405,24 @@ do_run() {
   stream_errors "$dir/raw.jsonl" >"$dir/provider-errors.log"
   [ -s "$dir/provider-errors.log" ] || rm -f "$dir/provider-errors.log"
   IFS='|' read -r class action <<<"$(classify_attempt "$exit_code" "$worker" "$session" "$dir/stderr.log" "$dir/provider-errors.log")"
+  if [ "$linked" -eq 1 ] && [ "$provider_complete" -eq 0 ]; then
+    case "$exit_code" in
+      0|4|124|130) ;;
+      *) if [ "$service_lost" -eq 1 ] || service_lost_in "$dir/stderr.log" \
+           || { [ -n "$session" ] && [ "$(probe_service "$session")" = "unreachable" ]; }; then
+           service_lost=1
+           class=service_unavailable; action=retry_new_session
+         fi ;;
+    esac
+    if [ "$service_lost" -eq 1 ]; then
+      printf '%s\n' "ERROR: the OpenCode service went away while this linked worker ran. Retry once it is back (delegate.sh link-status)." >>"$dir/worker-report.txt"
+      lock_acquire "$tdir"
+      event_append "$tdir" service_lost "$(jq -c -n --arg a "$attempt" --arg s "${session:-}" '{attempt: $a, session_id: $s}')"
+      lock_release
+    elif [ "$exit_code" -eq 124 ]; then
+      interrupt_linked_session "$tdir" "$session" timeout
+    fi
+  fi
 
   lock_acquire "$tdir"
   if [ ! -f "$dir/result.json" ]; then
@@ -1567,7 +1651,7 @@ do_wait() {
 
 do_cancel() {
   require_task "${positionals[0]:-$wait_job}" || legacy_emit
-  local current adir pid i
+  local current adir pid i stopped_sid=""
   lock_acquire "$task_dir"
   if task_is_terminal "$task_dir"; then lock_release; emit_status; fi
   current="$(json_read "$task_dir/task.json" '.current_attempt')"
@@ -1588,6 +1672,7 @@ do_cancel() {
     printf '%s\n' "Cancelled by the supervisor before the worker reported." >"$adir/worker-report.txt"
     attempt_write_result "$adir" "$(json_read "$task_dir/task.json" '.session_id // ""')" "" "" 130 cancelled cancelled none
     attempt_finalize "$task_dir" "$current" >/dev/null
+    stopped_sid="$(json_read "$task_dir/task.json" '.session_id // ""')"
   elif [ -n "$current" ] && [ "$current" != "null" ] \
     && [ "$(task_state "$task_dir")" = "running" ]; then
     # Completion won the result-file race but had not yet folded its result.
@@ -1603,6 +1688,8 @@ do_cancel() {
       "$(jq -c -n --arg reason "${reason:-cancelled by the supervisor}" '{reason: $reason}')"
   fi
   lock_release
+  # After the kill: the client is gone, now make sure the turn is too.
+  [ -z "$stopped_sid" ] || interrupt_linked_session "$task_dir" "$stopped_sid" cancel
   if [ "$keep_task" -eq 0 ]; then
     archive_finished_task_sessions "$task_dir" || true
   fi
