@@ -773,7 +773,13 @@ reconcile_task() {
 
   # No result and no process: the run was interrupted. Record what we have
   # rather than inventing an outcome for it.
-  attempt_write_result "$adir" "" "" "" 1 failed interrupted inspect_diff
+  # A linked Attempt asks the service: gone means infrastructure, alive means
+  # its turn may still run, so it is interrupted (delegate.sh owns both).
+  local class=interrupted action=inspect_diff
+  if declare -F linked_attempt_lost >/dev/null; then
+    IFS='|' read -r class action <<<"$(linked_attempt_lost "$task_dir")"
+  fi
+  attempt_write_result "$adir" "" "" "" 1 failed "$class" "$action"
   event_append "$task_dir" task_reconciled \
     "$(jq -c -n --arg attempt "$current" '{attempt: $attempt, finding: "process_gone_without_result"}')"
   attempt_finalize "$task_dir" "$current" >/dev/null

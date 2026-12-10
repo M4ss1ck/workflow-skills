@@ -134,7 +134,7 @@ if [ "${1:-}" = "api" ]; then
   data() { local p="" a; for a in "$@"; do [ "$p" != "--data" ] || printf '%s' "$a"; p="$a"; done; }
   index="${STUB_DIR}/sessions/index.jsonl"
   [ -f "$index" ] || : >"$index"
-  if [ "${STUB_SERVICE_DOWN:-0}" = "1" ]; then
+  if [ "${STUB_SERVICE_DOWN:-0}" = "1" ] || [ -f "${STUB_DIR}/service-down" ]; then
     echo 'Error: Unable to connect. Is the computer able to access the url?' >&2
     exit 1
   fi
@@ -161,6 +161,12 @@ if [ "${1:-}" = "api" ]; then
       [ -z "$(printf '%s' "$payload" | jq -r '.parentID // empty')" ] || printf '%s\n' "$sid" >>"$linked_ids"
       jq -s --arg id "$sid" '{data: (map(select(.id == $id)) | last)}' "$index"
       exit 0 ;;
+    session.interrupt)
+      # STUB_INTERRUPT: true (default), false (nothing was running), fail.
+      case "${STUB_INTERRUPT:-true}" in
+        fail) echo 'stub interrupt failure' >&2; exit 1 ;;
+        *) jq -n --argjson i "${STUB_INTERRUPT:-true}" '{data: $i}'; exit 0 ;;
+      esac ;;
     session.move)
       sid="$(PNAME=sessionID param "$@")"
       [ "${STUB_MOVE_FAIL:-0}" != "1" ] || exit 0
@@ -2549,6 +2555,71 @@ ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate 
 jq -e '.would_link == false and .reason == "off" and .flag == "off"' <<<"$ls_" >/dev/null || fail "opencode: link-status --no-link wrong: $ls_"
 ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate "$oc" link-status)"
 grep -q '^link: linked' <<<"$ls_" || fail "opencode: link-status text lacks verdict: $ls_"
+
+# --- stopping linked workers (#30) -------------------------------------------
+# linked_start SESSION [ENV...] -> task id of a long-running linked Task.
+linked_start() {
+  TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION="$1" STUB_SLEEP=30 \
+    run_delegate "$oc" start --json --model t/m "linked stop $1" | jq -r .task_id
+}
+for mode in true false; do
+  t="$(linked_start "ses_stop_$mode")"; td="$(taskdir_of "$t")"
+  set +e; STUB_INTERRUPT="$mode" run_delegate "$oc" cancel "$t" >/dev/null 2>&1; rc=$?; set -e
+  [ "$rc" -eq 130 ] || fail "opencode: linked cancel ($mode) exit $rc"
+  last_event "$td" session_interrupted | jq -e --argjson i "$mode" --arg s "ses_stop_$mode" \
+    '.interrupted == $i and .reason == "cancel" and .session_id == $s' >/dev/null \
+    || fail "opencode: linked cancel ($mode) lacks session_interrupted: $(cat "$td/events.jsonl")"
+done
+t="$(linked_start ses_stop_fail)"; td="$(taskdir_of "$t")"
+set +e; err="$(STUB_INTERRUPT=fail run_delegate "$oc" cancel "$t" 2>&1 >/dev/null)"; rc=$?; set -e
+[ "$rc" -eq 130 ] || fail "opencode: failed interrupt changed cancel's exit: $rc"
+grep -q 'WARNING: could not interrupt linked session ses_stop_fail' <<<"$err" || fail "opencode: interrupt failure did not warn: $err"
+last_event "$td" session_interrupt_failed | grep -q '"reason":"cancel"' || fail "opencode: no session_interrupt_failed event"
+jq -e '.state == "cancelled"' "$td/task.json" >/dev/null || fail "opencode: failed interrupt did not cancel"
+# Standalone stops never call it.
+: >"$stub_dir/opencode-api.args"
+out="$(STUB_SLEEP=30 run_delegate "$oc" start --json --no-link --model t/m "standalone stop")"
+t="$(jq -r .task_id <<<"$out")"
+run_delegate "$oc" cancel "$t" >/dev/null 2>&1 || true
+api_arg 'session.interrupt' && fail "opencode: standalone cancel called session.interrupt"
+# The hard timeout interrupts a linked Session.
+t="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_stop_to STUB_SLEEP=30 \
+  run_delegate "$oc" start --json --timeout 1 --model t/m "linked timeout" | jq -r .task_id)"
+run_delegate "$oc" wait "$t" --poll-timeout 30 >/dev/null 2>&1 || true
+last_event "$(taskdir_of "$t")" session_interrupted | grep -q '"reason":"timeout"' \
+  || fail "opencode: linked timeout did not interrupt: $(cat "$(taskdir_of "$t")/events.jsonl")"
+# The service dying mid-Attempt ends it promptly as infrastructure.
+t="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_svc STUB_SLEEP=30 \
+  run_delegate "$oc" start --json --model t/m "service dies" | jq -r .task_id)"
+td="$(taskdir_of "$t")"
+sleep 1; touch "$stub_dir/service-down"; s0=$SECONDS
+run_delegate "$oc" wait "$t" --poll-timeout 25 >/dev/null 2>&1 || true
+rm -f "$stub_dir/service-down"
+[ $((SECONDS - s0)) -lt 20 ] || fail "opencode: service loss was not noticed promptly"
+jq -e '.failure_class == "service_unavailable" and .recommended_action == "retry_new_session"' "$td/task.json" >/dev/null \
+  || fail "opencode: service loss not classified as infrastructure: $(cat "$td/task.json")"
+last_event "$td" service_lost | grep -q '"session_id":"ses_svc"' || fail "opencode: no service_lost event"
+# recover: a dead runner with the service gone is infrastructure; with it alive,
+# the Session is interrupted.
+for svc in down up; do
+  t="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION="ses_rec_$svc" STUB_SLEEP=30 \
+    run_delegate "$oc" start --json --model t/m "recover $svc" | jq -r .task_id)"
+  td="$(taskdir_of "$t")"; ad="$td/attempts/attempt_001"
+  for _ in $(seq 50); do [ -s "$ad/provider.pid" ] && break; sleep 0.1; done
+  kill -9 "$(cat "$ad/pid")" 2>/dev/null || true
+  pp="$(cat "$ad/provider.pid")"; kill -9 -- "-$pp" 2>/dev/null || kill -9 "$pp" 2>/dev/null || true
+  sleep 0.3
+  [ "$svc" = up ] || touch "$stub_dir/service-down"
+  run_delegate "$oc" recover >/dev/null
+  rm -f "$stub_dir/service-down"
+  if [ "$svc" = down ]; then
+    jq -e '.failure_class == "service_unavailable" and .recommended_action == "retry_new_session"' "$td/task.json" >/dev/null \
+      || fail "opencode: recover did not classify service loss: $(cat "$td/task.json")"
+  else
+    jq -e '.failure_class == "interrupted"' "$td/task.json" >/dev/null || fail "opencode: recover (service up) wrong class"
+    last_event "$td" session_interrupted | grep -q '"reason":"recover"' || fail "opencode: recover did not interrupt the live Session"
+  fi
+done
 
 # The invariant held across the whole suite.
 [ ! -f "$stub_dir/invariant-violations" ] \
