@@ -39,6 +39,12 @@ A Session resumed into a new Task keeps the server of the Task that owned it.
 
 Task fields: `link` (`linked`|`standalone`), `parent_session_id`, `linked_sessions` (every linked child the Task created), `link_fallback_reason`, `server` (`service`|`standalone`). `show` prints a `LINK:` line; the `--json` flat view carries `link` and `parent_session_id`. Events: `session_linked`, `link_fallback`, `session_moved`.
 
+## Stopping a linked worker
+
+Cancel and the hard timeout kill the runner's process group as for any Task, then call `opencode api session.interrupt --param sessionID=<id>` on the service, since a killed client does not always end the turn there. `recover`, finding a linked runner dead while the service still knows its Session, interrupts it the same way. The result is a `session_interrupted` event (`interrupted: true|false`, `reason: cancel|timeout|recover`); `false` just means nothing was running. A failed call warns on stderr and records `session_interrupt_failed`; it never changes the stop's outcome or exit code. Standalone Tasks never call it.
+
+If the service dies or restarts while a linked Attempt runs, the runner notices on its next poll (each poll probes `session.get`), or from the client's connection error, and ends the Attempt with `failure_class: service_unavailable` and `recommended_action: retry_new_session`, plus a `service_lost` event, instead of waiting for the stall timer. `recover` classifies a dead linked runner whose service is unreachable the same way. Run `delegate.sh link-status` before retrying.
+
 ## Live smoke check (after an OpenCode upgrade)
 
 Run against the background service with throwaway sessions only. `P` is a parent you create for the check, never a real chat.
@@ -51,5 +57,6 @@ P=$(opencode api session.create --data '{"title":"smoke parent"}' | jq -r .data.
 2. **Permission inheritance.** Set a rule on `P` (`session.update` with `permissions`), create one child without `permissions` and one with `[]`, and `session.get` both: only the first carries the parent's rules.
 3. **`session.move` keeps `parentID`.** `session.move` a child to another directory, `session.get` it: the new `location.directory` and the same `parentID`.
 4. **`--standalone` aborts the parent.** Run a fresh child with `opencode run --standalone --session $C2 "reply OK"`: the parent's woken turn ends with `finish: "error"` (Step interrupted). This is why linked Tasks never use `--standalone`.
+5. **Killing the client aborts the turn, and `session.interrupt` reports it.** Start `opencode run --session $C3 "count slowly to 200, one number per line"` (no `--standalone`) and `kill -9` it after a few seconds. Then `opencode api session.interrupt --param sessionID=$C3`: it returns `true` if the turn was still running, `false` if the kill already ended it. Wait a few seconds and export `C3`: no new parts after the interrupt, and the last assistant message is finished. If the call fails or its output is not a boolean (bare or under `data`, or `{interrupted: bool}`), `provider_interrupt_session` in `delegate.sh` needs updating.
 
 Clean up: archive every child and `P` (`opencode api patch /api/session/<id> --data '{"archived":true}'`) or delete them in the app.
