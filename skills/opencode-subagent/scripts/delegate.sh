@@ -796,7 +796,9 @@ record_link() {
 create_linked_session() {
   local dir="$1" parent="$2" title="$3" sid
   sid="$(provider_create_linked "$parent" "$title" "$(basename "$dir")")" && valid_session_id "$sid" || return 1
-  task_update "$dir" '.session_id = $s' --arg s "$sid"
+  # linked_sessions outlives a later retry --no-link: those ids are never
+  # archived and never touched through --standalone.
+  task_update "$dir" '.session_id = $s | .linked_sessions = ((.linked_sessions // []) + [$s] | unique)' --arg s "$sid"
   event_append "$dir" session_linked \
     "$(jq -c -n --arg s "$sid" --arg p "$parent" '{session_id: $s, parent_session_id: $p, server: "service"}')"
   printf '%s\n' "$sid"
@@ -889,7 +891,7 @@ set_session_archived() {
   if [ "$value" = true ]; then event_type=session_archived; verb=archive
   else event_type=session_unarchived; verb=unarchive; fi
   # A linked Session stays visible under the chat that launched it.
-  if task_linked "$dir"; then
+  if task_linked "$dir" || jq -e --arg s "$root" '(.linked_sessions // []) | index($s)' "$dir/task.json" >/dev/null 2>&1; then
     event_append "$dir" session_archive_skipped \
       "$(jq -c -n --arg session_id "$root" --argjson archived "$value" \
         '{session_id: $session_id, archived: $archived, reason: "linked"}')"
