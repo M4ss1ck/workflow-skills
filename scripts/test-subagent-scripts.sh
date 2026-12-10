@@ -32,8 +32,9 @@ run_delegate() {
   STUB_NO_FINAL="${STUB_NO_FINAL:-0}" \
   STUB_EXPORT_FAIL="${STUB_EXPORT_FAIL:-0}" \
   STUB_API_FAIL="${STUB_API_FAIL:-0}" \
+  STUB_SERVICE_DOWN="${STUB_SERVICE_DOWN:-0}" \
   STUB_STREAM_ERROR="${STUB_STREAM_ERROR:-}" \
-  STUB_VERSION="${STUB_VERSION:-2.0.16}" \
+  STUB_VERSION="${STUB_VERSION:-2.4.6}" \
   STUB_SILENT_SLEEP="${STUB_SILENT_SLEEP:-0}" \
   STUB_SESSION="${STUB_SESSION:-ses_oc1}" \
   STUB_STEPS="${STUB_STEPS:-1}" \
@@ -77,7 +78,7 @@ launch_and_wait() {
 cat >"$stub_dir/opencode" <<'STUB'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then
-  echo "opencode v${STUB_VERSION:-2.0.16}"
+  echo "opencode v${STUB_VERSION:-2.4.6}"
   exit 0
 fi
 store_of() { printf '%s/sessions/%s.jsonl' "$STUB_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9_' '_')"; }
@@ -133,6 +134,10 @@ if [ "${1:-}" = "api" ]; then
   data() { local p="" a; for a in "$@"; do [ "$p" != "--data" ] || printf '%s' "$a"; p="$a"; done; }
   index="${STUB_DIR}/sessions/index.jsonl"
   [ -f "$index" ] || : >"$index"
+  if [ "${STUB_SERVICE_DOWN:-0}" = "1" ]; then
+    echo 'Error: Unable to connect. Is the computer able to access the url?' >&2
+    exit 1
+  fi
   case "${1:-}" in
     session.get)
       sid="$(PNAME=sessionID param "$@")"
@@ -452,11 +457,11 @@ grep -qx 'do the thing' "$td/attempts/attempt_001/request.md" \
 # the Task is created with its own durable state and an append-only history
 jq -e '.task_id == "'"$task"'" and .attempt_count == 1 and .current_attempt == "attempt_001"' \
   "$td/task.json" >/dev/null || fail "opencode: task.json wrong: $(cat "$td/task.json")"
-jq -e '.opencode_version == "2.0.16"' "$td/attempts/attempt_001/meta.json" >/dev/null \
+jq -e '.opencode_version == "2.4.6"' "$td/attempts/attempt_001/meta.json" >/dev/null \
   || fail "opencode: exact CLI version was not persisted with the attempt"
 jq -e '.type == "task_created" and .seq == 1' <(head -1 "$td/events.jsonl") >/dev/null \
   || fail "opencode: first event is not task_created"
-jq -e 'select(.type == "attempt_started") | .opencode_version == "2.0.16"' "$td/events.jsonl" >/dev/null \
+jq -e 'select(.type == "attempt_started") | .opencode_version == "2.4.6"' "$td/events.jsonl" >/dev/null \
   || fail "opencode: attempt_started event omitted the exact CLI version"
 
 # the dedicated worker agent is installed where opencode can resolve it
@@ -2465,6 +2470,85 @@ out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=
 jq -e '.link == "standalone"' <<<"$out" >/dev/null || fail "opencode: create failure did not fall back"
 jq -e '.link_fallback_reason == "create_failed"' "$(taskdir_of "$(jq -r .task_id <<<"$out")")/task.json" >/dev/null \
   || fail "opencode: create_failed not recorded"
+
+# Fallback reasons the service and the CLI cause.
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_down STUB_SERVICE_DOWN=1 \
+  run_delegate "$oc" run --json --model t/m "service down")"
+jq -e '.link_fallback_reason == "service_unreachable" and .server == "standalone"' "$(taskdir_of "$(jq -r .task_id <<<"$out")")/task.json" >/dev/null \
+  || fail "opencode: service_unreachable not recorded"
+: >"$stub_dir/opencode-create.jsonl"
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_old STUB_VERSION=2.3.9 \
+  run_delegate "$oc" run --json --model t/m "old cli link")"
+jq -e '.link_fallback_reason == "unsupported_opencode"' "$(taskdir_of "$(jq -r .task_id <<<"$out")")/task.json" >/dev/null \
+  || fail "opencode: unsupported_opencode not recorded"
+[ ! -s "$stub_dir/opencode-create.jsonl" ] || fail "opencode: created a linked session on OpenCode 2.3"
+
+# --link: a usage error naming the reason whenever nothing is linkable; no Task is left behind.
+ntasks() { find "$stub_dir/state/workflow-skills/subagents" -maxdepth 1 -name 'task_*' | wc -l; }
+for case_ in "no_parent_env|" "parent_not_found|TEST_OPENCODE_SESSION_ID=ses_ghost" \
+  "service_unreachable|TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SERVICE_DOWN=1" \
+  "unsupported_opencode|TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_VERSION=2.3.9"; do
+  want="${case_%%|*}"; before="$(ntasks)"
+  set +e
+  msg="$( eval "${case_#*|} run_delegate \"\$oc\" start --link --model t/m forced" 2>&1)"; code=$?
+  set -e
+  [ "$code" -eq 2 ] || fail "opencode: --link ($want) should exit 2, got $code: $msg"
+  grep -q "cannot be linked: $want" <<<"$msg" || fail "opencode: --link error lacks $want: $msg"
+  [ "$(ntasks)" -eq "$before" ] || fail "opencode: --link ($want) left a Task behind"
+done
+
+# --link beats a key set to off; --no-link beats auto with a live parent.
+printf 'OPENCODE_SUBAGENT_LINK=off\n' >"$conf_file"
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_forced \
+  run_delegate "$oc" run --json --link --model t/m "forced link")"
+jq -e '.link == "linked" and .parent_session_id == "ses_parent"' <<<"$out" >/dev/null || fail "opencode: --link did not override off: $out"
+rm -f "$conf_file"
+: >"$stub_dir/opencode-create.jsonl"
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_nolink \
+  run_delegate "$oc" run --json --no-link --model t/m "no link")"
+nl_task="$(jq -r .task_id <<<"$out")"
+jq -e '.link == "standalone" and .link_fallback_reason == null' "$(taskdir_of "$nl_task")/task.json" >/dev/null \
+  || fail "opencode: --no-link Task record wrong"
+[ ! -s "$stub_dir/opencode-create.jsonl" ] || fail "opencode: --no-link created a linked session"
+set +e; msg="$(run_delegate "$oc" start --link --resume ses_nolink --model t/m "x" 2>&1)"; code=$?; set -e
+[ "$code" -eq 2 ] || fail "opencode: --link with --resume should exit 2, got $code"
+
+# Retry: the flags need --new-session; --link turns a standalone Task into a linked one.
+set +e; msg="$(run_delegate "$oc" retry "$nl_task" --link --reason r "again" 2>&1)"; code=$?; set -e
+[ "$code" -eq 2 ] && grep -q 'need --new-session' <<<"$msg" || fail "opencode: retry --link without --new-session: $code $msg"
+TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_relinked \
+  run_delegate "$oc" retry "$nl_task" --new-session --link --reason "link it" "again" >/dev/null
+run_delegate "$oc" wait "$nl_task" --poll-timeout 30 >/dev/null
+jq -e '.link == "linked" and .server == "service" and .session_id == "ses_relinked"' "$(taskdir_of "$nl_task")/task.json" >/dev/null \
+  || fail "opencode: retry --link did not link: $(cat "$(taskdir_of "$nl_task")/task.json")"
+grep -q '^api 1 api --standalone patch /api/session/ses_nolink' "$stub_dir/opencode-standalone.log" \
+  || fail "opencode: superseded standalone Session not archived through --standalone: $(grep ses_nolink "$stub_dir/opencode-standalone.log")"
+# --no-link on the linked Task: a standalone Session, the linked one left alone.
+STUB_SESSION=ses_unlinked run_delegate "$oc" retry "$nl_task" --new-session --no-link --reason "unlink" "again" >/dev/null
+run_delegate "$oc" wait "$nl_task" --poll-timeout 30 >/dev/null
+jq -e '.link == "standalone" and .server == "standalone"' "$(taskdir_of "$nl_task")/task.json" >/dev/null \
+  || fail "opencode: retry --no-link did not unlink"
+api_arg 'patch /api/session/ses_relinked' && fail "opencode: retry --no-link archived the linked Session"
+run_delegate "$oc" decide "$nl_task" accept --reason "flags fixture" >/dev/null
+
+# link-status: what a launch here would do, and why.
+ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate "$oc" link-status --json)"
+jq -e '.would_link == true and .reason == null and .service == "reachable" and .parent_env == true
+    and .opencode_version == "2.4.6" and .value == "auto" and .source == "default"' <<<"$ls_" >/dev/null \
+  || fail "opencode: link-status (linkable) wrong: $ls_"
+ls_="$(run_delegate "$oc" link-status --json)"
+jq -e '.would_link == false and .reason == "no_parent_env" and .service == "reachable" and .parent_env == false' <<<"$ls_" >/dev/null \
+  || fail "opencode: link-status (no env) wrong: $ls_"
+ls_="$(TEST_OPENCODE_SESSION_ID=ses_ghost run_delegate "$oc" link-status --json)"
+jq -e '.reason == "parent_not_found"' <<<"$ls_" >/dev/null || fail "opencode: link-status (ghost) wrong: $ls_"
+ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_SERVICE_DOWN=1 run_delegate "$oc" link-status --json)"
+jq -e '.reason == "service_unreachable" and .service == "unreachable"' <<<"$ls_" >/dev/null || fail "opencode: link-status (down) wrong: $ls_"
+ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_VERSION=2.3.9 run_delegate "$oc" link-status --json)"
+jq -e '.reason == "unsupported_opencode" and .version_ok == false' <<<"$ls_" >/dev/null || fail "opencode: link-status (old) wrong: $ls_"
+ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate "$oc" link-status --json --no-link)"
+jq -e '.would_link == false and .reason == "off" and .flag == "off"' <<<"$ls_" >/dev/null || fail "opencode: link-status --no-link wrong: $ls_"
+ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate "$oc" link-status)"
+grep -q '^link: linked' <<<"$ls_" || fail "opencode: link-status text lacks verdict: $ls_"
 
 # The invariant held across the whole suite.
 [ ! -f "$stub_dir/invariant-violations" ] \

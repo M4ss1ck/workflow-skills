@@ -166,6 +166,12 @@ doctor() {
   else
     printf '%-10s none  %s (no saved subagent model defaults)\n' "conf" "$conf"
   fi
+  if command -v opencode-delegate >/dev/null 2>&1 && opencode-delegate link-status >/dev/null 2>&1; then
+    printf '%-10s %s\n' "link" "$(opencode-delegate link-status | head -1 | sed 's/^link: //')"
+    opencode-delegate link-status | tail -n +2 | sed 's/^/           /'
+  else
+    printf '%-10s none  opencode-delegate on PATH cannot report link status (re-run install.sh)\n' "link"
+  fi
   if command -v opencode-delegate >/dev/null 2>&1 && opencode-delegate route identity >/dev/null 2>&1; then
     printf '%-10s\n' "routing"
     opencode-delegate route doctor 2>&1 | sed 's/^/           /' || true

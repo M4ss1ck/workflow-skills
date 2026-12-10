@@ -258,6 +258,7 @@ fi
 out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
 echo "$out" | grep -q 'worker' || { echo "FAIL  --doctor missing worker agent line" >&2; exit 1; }
 echo "$out" | grep -q '^orchestrate ' || { echo "FAIL  --doctor missing orchestrate command line" >&2; exit 1; }
+echo "$out" | grep -q '^link ' || { echo "FAIL  --doctor missing link line" >&2; exit 1; }
 echo "$out" | grep -q '^compare ' || { echo "FAIL  --doctor missing compare command line" >&2; exit 1; }
 echo "$out" | grep -q '^frugal ' || { echo "FAIL  --doctor missing frugal command line" >&2; exit 1; }
 echo "$out" | grep -q '^model-compare ' || { echo "FAIL  --doctor missing model-compare line" >&2; exit 1; }
