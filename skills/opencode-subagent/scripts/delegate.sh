@@ -1241,6 +1241,21 @@ do_run() {
 require_task() {
   local id="${1:-}"
   [ -n "$id" ] || die "missing task id (see: delegate.sh list)"
+  if ! task_exists "$id" && ! legacy_job_exists "$id" && valid_session_id "$id"; then
+    # A Session id addresses the one Task that ever used it (current or
+    # superseded). None or several is a usage error naming the matches.
+    local d matches=""
+    for d in "$state_root"/task_*/; do
+      [ -f "${d}task.json" ] || continue
+      task_session_ids "${d%/}" | grep -qxF -- "$id" || continue
+      matches="${matches:+$matches }$(basename "${d%/}")"
+    done
+    case "$matches" in
+      '') die "unknown task or session: $id (looked in $state_root; see: delegate.sh list)" ;;
+      *' '*) die "session $id belongs to several tasks: $matches; address one by task id" ;;
+    esac
+    id="$matches"
+  fi
   if task_exists "$id"; then
     task_id="$id"
     task_dir="$state_root/$id"
