@@ -676,9 +676,9 @@ opencode_supports_link() {
   [ "$maj" -gt 2 ] || { [ "$maj" -eq 2 ] && [ "$min" -ge 4 ]; }
 }
 
-# probe_service ID -> found | not_found | unreachable. A 404 / NotFound reply
-# proves the service answered; anything else (no reply, refused, garbage) is
-# treated as the service being out of reach.
+# probe_service ID -> found | not_found | unreachable. Any HTTP reply (404 for
+# an unknown id, 400 for a malformed one, verified on 2.4.6) proves the service
+# answered; no reply at all (refused, timed out) means it is out of reach.
 probe_service() {
   local out err rc=0
   err="$(mktemp)"
@@ -687,7 +687,7 @@ probe_service() {
     rm -f "$err"; echo found; return 0
   fi
   out="$out $(cat "$err")"; rm -f "$err"
-  case "$out" in *NotFound*|*"HTTP 404"*) echo not_found ;; *) echo unreachable ;; esac
+  case "$out" in *NotFound*|*"HTTP "[1-5][0-9][0-9]*) echo not_found ;; *) echo unreachable ;; esac
 }
 
 # Why a new Session here cannot be linked, or nothing when it can.
@@ -1824,16 +1824,7 @@ do_launch() {
   preflight
   resolve_cwd
 
-  task_id="task_$(date +%Y%m%d-%H%M%S)-$RANDOM"
-  task_dir="$state_root/$task_id"
-  while ! mkdir "$task_dir" 2>/dev/null; do
-    task_id="task_$(date +%Y%m%d-%H%M%S)-$RANDOM"
-    task_dir="$state_root/$task_id"
-  done
-
-  warn_shared_tree "$task_id"
-  note_awaiting_tasks
-
+  # Decided before the Task exists, so a --link usage error leaves nothing.
   # A Session resumed into a new Task keeps the server it was created on: a
   # linked one stays linked. A new Session follows OPENCODE_SUBAGENT_LINK.
   local resumed="$resume" prior
@@ -1849,6 +1840,16 @@ do_launch() {
   else
     resolve_link
   fi
+
+  task_id="task_$(date +%Y%m%d-%H%M%S)-$RANDOM"
+  task_dir="$state_root/$task_id"
+  while ! mkdir "$task_dir" 2>/dev/null; do
+    task_id="task_$(date +%Y%m%d-%H%M%S)-$RANDOM"
+    task_dir="$state_root/$task_id"
+  done
+
+  warn_shared_tree "$task_id"
+  note_awaiting_tasks
 
   lock_acquire "$task_dir"
   task_create "$task_dir" "$task_id" "${cwd:-$PWD}" "$model" "$hard_timeout" "$(task_title "$spec")"
@@ -1986,10 +1987,17 @@ do_retry() {
   # The superseded Session's purpose ended with the decision to replace it, so
   # archive it now instead of leaving it listed for the Task's remaining life.
   if [ -n "$superseded" ] && [ "$prev_server" != linked ]; then
-    local cur_flags=(${oc_flags[@]+"${oc_flags[@]}"})
-    oc_flags=(--standalone)
-    set_session_archived "$task_dir" "$superseded" true || true
-    oc_flags=(${cur_flags[@]+"${cur_flags[@]}"})
+    if task_linked "$task_dir"; then
+      # retry --link: the Task is linked now, its old Session is not.
+      oc_flags=(--standalone)
+      if provider_set_archived "$superseded" true; then
+        event_append "$task_dir" session_archived \
+          "$(jq -c -n --arg s "$superseded" '{session_id: $s, root_session_id: $s}')"
+      fi
+      oc_flags=()
+    else
+      set_session_archived "$task_dir" "$superseded" true || true
+    fi
   fi
   # A different Session explicitly resumed into this Task is in use again.
   if [ -n "$explicit_resume" ] && [ "$explicit_resume" != "$prev_session" ]; then
