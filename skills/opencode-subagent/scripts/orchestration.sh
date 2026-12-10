@@ -917,6 +917,8 @@ json_status() {
       parent_session_id: .parent_session_id,
       model: .model,
       agent: .agent,
+      launched_by: (.launched_by // "shell"),
+      launch_agent_id: .launch_agent_id,
       cwd: .cwd,
       state_dir: $state_dir,
       verification_count: .verification_count,

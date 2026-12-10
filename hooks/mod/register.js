@@ -1,0 +1,232 @@
+// Claude Code mod: OpenCode workers as native subagents (issue #27, proof of concept).
+//
+// It registers two subagent types, opencode-worker and opencode-researcher. When Claude
+// starts one with the Agent tool, this module answers the subagent's model requests
+// (turn.step) itself, so no Claude model does the work:
+//   first step   runs `delegate.sh start --json` with the type's role and the subagent's cwd,
+//                then answers with a Bash row running that Task's `wait`;
+//   middle steps answer with one Bash row: `wait TASK --poll-timeout 50 --json`, so no
+//                request is silent for long; tool.call/tool.check allow exactly that command;
+//   last step    once the Attempt is no longer running, says the report and ends the turn.
+// delegate.sh stays the engine: Tasks, verification and decisions are unchanged.
+//
+// Failure isolation: every hook falls back to next(e) for anything that is not one of these
+// subagents; for one of them, an error ends the turn with an error report.
+
+export const PLUGIN = 'workflow-skills'
+export const ROLES = { 'opencode-worker': 'worker', 'opencode-researcher': 'researcher' }
+export const POLL_SECONDS = 50
+const KEY = id => `opencode-mod:${id}`
+
+const SHARED =
+  'It runs as an opencode-delegate Task: the result names the Task id and Session id and is the worker\'s claim, not a verified fact. ' +
+  'Verify it yourself with `opencode-delegate verify TASK -- <cmd>`, then record your decision with `opencode-delegate decide TASK accept|retry|reject|take_over --reason ...`. ' +
+  'The worker sees only the prompt, never this conversation: give it the goal, the paths, what must not change and how success is checked.'
+
+const RELAY =
+  'This agent type is run by the workflow-skills mod, which answers every turn of this conversation itself. ' +
+  'The Bash rows are its progress rows. If you are ever called, use no tool and reply only: ' +
+  '"The workflow-skills mod did not run this turn. Check that the plugin is enabled; the transcript names any error."'
+
+export const AGENT_SPECS = [
+  {
+    name: 'opencode-worker',
+    description:
+      'Hands a bounded, already-designed implementation task (edits, tests, mechanical refactors) to a cheap OpenCode worker model. ' +
+      'Pick it when the design is settled and success is mechanically checkable. Not for research or review: use opencode-researcher. ' +
+      SHARED,
+    prompt: RELAY,
+  },
+  {
+    name: 'opencode-researcher',
+    description:
+      'Hands read-only research or code review to an OpenCode researcher (web search and fetch, read-only shell allowlist, no edits). ' +
+      'Pick it for investigation, docs or API lookups and diff reviews. Not for edits: use opencode-worker. ' +
+      SHARED,
+    prompt: RELAY,
+  },
+]
+
+/** The role for a subagent type, plugin-prefixed or bare; undefined for any other type. */
+export function roleOfType(type) {
+  if (typeof type !== 'string') return undefined
+  const bare = type.startsWith(`${PLUGIN}:`) ? type.slice(PLUGIN.length + 1) : type
+  return Object.prototype.hasOwnProperty.call(ROLES, bare) ? ROLES[bare] : undefined
+}
+
+const quote = s => `'${String(s).replace(/'/g, `'\\''`)}'`
+
+export function delegatePath(root) {
+  return `${root}/skills/opencode-subagent/scripts/delegate.sh`
+}
+
+/** The one command a mod subagent may run: its Task's wait. */
+export function waitCommand(root, taskId) {
+  return `bash ${quote(delegatePath(root))} wait ${taskId} --poll-timeout ${POLL_SECONDS} --json`
+}
+
+export function elapsed(seconds) {
+  const s = Math.max(0, Math.round(Number(seconds) || 0))
+  return s < 60 ? `${s}s` : `${Math.floor(s / 60)}m${String(s % 60).padStart(2, '0')}s`
+}
+
+/** The row title: the worker's model, elapsed time and last progress. */
+export function rowTitle(status) {
+  const act = typeof status.activity === 'string' && status.activity.trim() !== '' ? status.activity.trim() : 'working'
+  const line = act.split('\n')[0].slice(0, 80)
+  return `${status.model || 'opencode'} · ${elapsed(status.elapsed_seconds)} · ${line}`
+}
+
+/** The final report Claude reads when the Attempt is no longer running. */
+export function finalReport(role, s) {
+  const files = Array.isArray(s.changed_files) && s.changed_files.length ? s.changed_files.map(f => `- ${f}`).join('\n') : '(none)'
+  const worker = s.outcome && s.outcome.worker ? s.outcome.worker : 'unknown'
+  return [
+    `[opencode-${role}] ${s.state} · worker=${worker} · ${s.model || 'unknown model'} · ${elapsed(s.elapsed_seconds)}`,
+    '',
+    'Report:',
+    typeof s.report === 'string' && s.report.trim() !== '' ? s.report.trim() : '(no report)',
+    '',
+    'Changed files:',
+    files,
+    '',
+    `Task: ${s.task_id}`,
+    `Session: ${s.session_id || 'unknown'}`,
+    `Recommended action: ${s.recommended_action || 'inspect'}`,
+    '',
+    `This is the worker's claim. Verify it (opencode-delegate verify ${s.task_id} -- <cmd>), then decide (opencode-delegate decide ${s.task_id} accept|retry|reject|take_over --reason ...).`,
+  ].join('\n')
+}
+
+export function errorReport(role, what, taskId) {
+  return [
+    `[opencode-${role || 'worker'}] error · ${what}`,
+    taskId ? `Task: ${taskId} (still on record: opencode-delegate status ${taskId})` : 'No Task was started.',
+  ].join('\n')
+}
+
+function newToolUseId() {
+  const bytes = crypto.getRandomValues(new Uint8Array(12))
+  return `toolu_ocm${Array.from(bytes, b => b.toString(16).padStart(2, '0')).join('')}`
+}
+
+async function* say(e, text) {
+  yield { kind: 'text', index: 0, text }
+  yield { kind: 'stop', stopReason: 'end_turn', usage: null }
+  return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
+}
+
+async function* bashRow(e, command, description) {
+  const input = { command, description, timeout: (POLL_SECONDS + 70) * 1000 }
+  yield { kind: 'tool', index: 0, id: newToolUseId(), name: 'Bash' }
+  yield { kind: 'input', index: 0, json: JSON.stringify(input) }
+  yield { kind: 'stop', stopReason: 'tool_use', usage: null }
+  return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ name: 'Bash', input }], stopReason: 'tool_use', usage: null }
+}
+
+/** Run delegate.sh with --json; resolves to the parsed object or throws with the reason. */
+async function delegateJson($, args) {
+  const run = await $.process.run(['bash', delegatePath($.plugin.root), ...args], { timeoutMs: 120_000 })
+  let parsed
+  try {
+    parsed = JSON.parse(run.stdout)
+  } catch {
+    const why = (run.stderr || run.stdout || '').trim().split('\n').slice(-3).join(' ')
+    throw new Error(`opencode-delegate ${args[0]} exited ${run.exitCode}: ${why || 'no output'}`)
+  }
+  return parsed
+}
+
+// Records of this module's subagents by agentId, so a failure of the store is still known as ours.
+const ours = new Map()
+
+async function recordOf($, agentId) {
+  if (agentId === undefined) return undefined
+  const stored = await $.store.get(KEY(agentId))
+  const rec = stored && typeof stored === 'object' && stored.role ? stored : ours.get(agentId)
+  if (rec !== undefined) ours.set(agentId, rec)
+  return rec
+}
+
+async function* modStep($, e, rec) {
+  const root = $.plugin.root
+  if (!rec.taskId) {
+    // The subagent's own directory: its worktree under isolation: worktree, else the session's.
+    const info = await $.agent.list().then(list => list.find(a => a.id === e.agentId), () => undefined)
+    const cwd = (info && info.cwd) || rec.cwd || '.'
+    const started = await delegateJson($, [
+      'start', '--json', '--role', rec.role, '--cwd', cwd,
+      '--launched-by', 'claude-mod', '--agent-id', e.agentId, '--', rec.prompt,
+    ])
+    if (!started.task_id) throw new Error('opencode-delegate start returned no task id')
+    rec = { ...rec, taskId: started.task_id }
+    ours.set(e.agentId, rec)
+    await $.store.set(KEY(e.agentId), rec)
+    if (started.state !== 'running') return yield* say(e, finalReport(rec.role, started))
+    return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(started))
+  }
+  const status = await delegateJson($, ['status', rec.taskId, '--json'])
+  if (status.state === 'running') return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(status))
+  await $.store.set(KEY(e.agentId), { ...rec, done: true })
+  return yield* say(e, finalReport(rec.role, status))
+}
+
+export function register(on) {
+  on('session.start', async ($, e, next) => {
+    for (const spec of AGENT_SPECS) {
+      await $.agent.register({ ...spec, model: 'haiku', omitClaudeMd: true, tools: ['Bash'] })
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
+
+  on('agent.spawn', async ($, e, next) => {
+    const role = roleOfType(e.subagentType)
+    const spawned = await next(e)
+    if (role === undefined || e.resume || !spawned || spawned.agentId === undefined) return spawned
+    const rec = { role, cwd: e.cwd || null, prompt: e.prompt, taskId: null }
+    ours.set(spawned.agentId, rec)
+    // The store keeps the record across a module reload; a failed write leaves the copy in memory.
+    await $.store.set(KEY(spawned.agentId), rec).catch(() => {})
+    return spawned
+  }).catch(($, e, next) => next(e))
+
+  on('turn.step', async function* ($, e, next) {
+    if (e.agentId === undefined) return yield* next(e)
+    let rec
+    try {
+      rec = await recordOf($, e.agentId)
+    } catch (err) {
+      if (!ours.has(e.agentId)) return yield* next(e)
+      return yield* say(e, errorReport(ours.get(e.agentId).role, `the mod could not read its state (${err && err.message})`))
+    }
+    if (rec === undefined) return yield* next(e)
+    try {
+      return yield* modStep($, e, rec)
+    } catch (err) {
+      return yield* say(e, errorReport(rec.role, String((err && err.message) || err), rec.taskId))
+    }
+  }).catch(async function* ($, e, next) {
+    if (e.agentId === undefined || !ours.has(e.agentId)) return yield* next(e)
+    return yield* say(e, errorReport(ours.get(e.agentId).role, `the mod failed (${next.error ? next.error.kind : 'unknown'})`))
+  })
+
+  // A mod subagent runs its own Task's wait and nothing else.
+  on('tool.call', async ($, e, next) => {
+    if (e.agentId === undefined) return next(e)
+    const rec = await recordOf($, e.agentId)
+    if (rec === undefined) return next(e)
+    if (e.tool === 'Bash' && rec.taskId && e.command === waitCommand($.plugin.root, rec.taskId)) return next(e)
+    return { deny: 'An opencode subagent runs only its own opencode-delegate wait.' }
+  }).catch(($, e, next) => (e.agentId !== undefined && ours.has(e.agentId) ? { deny: 'The workflow-skills mod failed; nothing was run.' } : next(e)))
+
+  on('tool.check', { tool: 'Bash' }, async ($, e, next) => {
+    if (e.agentId === undefined) return next(e)
+    const rec = await recordOf($, e.agentId)
+    if (rec === undefined) return next(e)
+    // tool.check carries the tool's arguments under e.input; tool.call carries them as fields.
+    const command = e.input && typeof e.input === 'object' ? e.input.command : e.command
+    return rec.taskId && command === waitCommand($.plugin.root, rec.taskId)
+      ? { decision: 'allow', reason: "The opencode subagent's own wait on its Task." }
+      : { decision: 'deny', reason: 'An opencode subagent runs only its own opencode-delegate wait.' }
+  }).catch(($, e, next) => next(e))
+}

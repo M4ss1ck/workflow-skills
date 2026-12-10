@@ -1410,6 +1410,20 @@ echo "$out" | jq -e '.task_id | startswith("task_")' >/dev/null || fail "opencod
 echo "$out" | jq -e '.job_id == .task_id' >/dev/null || fail "opencode: job_id alias missing: $out"
 echo "$out" | jq -e '.cwd != null' >/dev/null || fail "opencode: start --json cwd missing: $out"
 task="$(echo "$out" | jq -r .task_id)"
+echo "$out" | jq -e '.launched_by == "shell" and .launch_agent_id == null' >/dev/null \
+  || fail "opencode: a shell launch is not marked shell: $out"
+
+# The Claude Code mod marks its launches; show and --json carry the marker.
+out="$(run_delegate "$oc" start --json --launched-by claude-mod --agent-id agent_a1b2 "mod task")"
+mt="$(echo "$out" | jq -r .task_id)"
+echo "$out" | jq -e '.launched_by == "claude-mod" and .launch_agent_id == "agent_a1b2"' >/dev/null \
+  || fail "opencode: start --json missing the launch marker: $out"
+run_delegate "$oc" show --json "$mt" | jq -e '.launched_by == "claude-mod" and .launch_agent_id == "agent_a1b2"' >/dev/null \
+  || fail "opencode: show --json missing the launch marker"
+run_delegate "$oc" show "$mt" | grep -q '^LAUNCHED BY: claude-mod agent=agent_a1b2$' \
+  || fail "opencode: show missing the launch marker"
+if run_delegate "$oc" start --launched-by 'bad name' "x" >/dev/null 2>&1; then fail "opencode: bad --launched-by accepted"; fi
+run_delegate "$oc" wait "$mt" >/dev/null 2>&1 || true
 
 # wait --json describes the completed task
 res="$(run_delegate "$oc" wait "$task" --json --poll-timeout 30)"

@@ -58,6 +58,8 @@
 #   --reports-only           recover saved final reports without crash reconciliation
 #   --dry-run                archive: list Sessions that would be archived, patch none
 #   --json                   machine-readable output
+#   --launched-by NAME       start/run: record who launched the Task (default: shell)
+#   --agent-id ID            start/run: the launcher's agent id (Claude Code mod)
 #
 # Exit codes: 0 finished  1 verification failed  2 usage/config  3 still running
 #             4 incomplete turn (resume it)  5 still running but stalled
@@ -134,6 +136,8 @@ runner_attemptdir=""
 json_out=0
 reason=""
 label=""
+launched_by="shell"
+launch_agent_id=""
 stream="report"
 new_session=0
 only_active=0
@@ -199,6 +203,8 @@ while [ "$#" -gt 0 ]; do
     --new-session)  new_session=1 ;;
     --reason)       shift; reason="${1:?--reason requires text}" ;;
     --label)        shift; label="${1:?--label requires text}" ;;
+    --launched-by)  shift; launched_by="${1:?--launched-by requires a name}" ;;
+    --agent-id)     shift; launch_agent_id="${1:?--agent-id requires an id}" ;;
     --stream)       shift; stream="${1:?--stream requires a name}" ;;
     --timeout)      shift; hard_timeout="${1:?--timeout requires seconds}" ;;
     --save-default) save_default=1 ;;
@@ -1339,7 +1345,8 @@ emit_status() {
   local code
   lock_acquire "$task_dir"
   if [ "$json_out" -eq 1 ]; then json_status "$task_dir" | jq --arg why "$wait_returned" --argjson stall "${stall_threshold:-null}" \
-      '.wait_returned = $why | .stall_threshold_seconds = $stall'; else
+      --arg act "$(attempt_running "$task_dir" && attempt_activity "$task_dir/attempts/$(json_read "$task_dir/task.json" '.current_attempt')")" \
+      '.wait_returned = $why | .stall_threshold_seconds = $stall | .activity = (if $act == "" then null else $act end)'; else
     local adir
     if attempt_running "$task_dir"; then
       adir="$task_dir/attempts/$(json_read "$task_dir/task.json" '.current_attempt')"
@@ -1711,6 +1718,8 @@ note_awaiting_tasks() {
 
 do_launch() {
   [ -n "$spec" ] || die "missing task spec"
+  [[ "$launched_by" =~ ^[A-Za-z0-9_-]{1,64}$ ]] || die "--launched-by takes letters, digits, _ and -"
+  [ -z "$launch_agent_id" ] || [[ "$launch_agent_id" =~ ^[A-Za-z0-9_.:-]{1,128}$ ]] || die "--agent-id: unsupported characters"
   inherit_session_role
   preflight
   resolve_cwd
@@ -1741,6 +1750,8 @@ do_launch() {
 
   lock_acquire "$task_dir"
   task_create "$task_dir" "$task_id" "${cwd:-$PWD}" "$model" "$hard_timeout" "$(task_title "$spec")"
+  task_update "$task_dir" '.launched_by = $by | .launch_agent_id = (if $aid == "" then null else $aid end)' \
+    --arg by "$launched_by" --arg aid "$launch_agent_id"
 
   local adir sid="" tree="${cwd:-$PWD}"
   if [ "$link_mode" = linked ] && [ -z "$resume" ]; then
@@ -2234,6 +2245,7 @@ do_show() {
     "STATE: \(.state)",
     "CWD: \(.cwd)",
     "MODEL: \(.model)   AGENT: \(.agent)",
+    "LAUNCHED BY: \(.launched_by // "shell")\(if .launch_agent_id then " agent=\(.launch_agent_id)" else "" end)",
     "SESSION: \(.session_id // "unknown")",
     "LINK: \(.link // "standalone")\(if .parent_session_id then " parent=\(.parent_session_id)" else "" end)\(if .link_fallback_reason then " fallback=\(.link_fallback_reason)" else "" end)",
     "OUTCOME: transport=\(.outcome.transport) worker=\(.outcome.worker) verification=\(.outcome.verification) supervisor=\(.outcome.supervisor)",
