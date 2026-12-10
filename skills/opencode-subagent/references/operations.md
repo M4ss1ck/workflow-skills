@@ -31,6 +31,8 @@ opencode-delegate route record --proposal P ... # record a routing decision
 opencode-delegate route doctor                  # hooks, PATH command, runtime, policy
 ```
 
+`TASK` may also be a Session id (current or superseded) that belongs to exactly one Task; `--json` output is the same either way. A Session id matching no Task or several Tasks exits `2` and names the matches.
+
 Decisions: `accept` · `retry` · `reject` · `cancel` · `take_over` · `continue_waiting`. `--reason` is required for `retry`, `reject` and `take_over` — the reason is the durable record of why.
 
 Terminal decisions (`accept`, `reject`, `take_over`, plain `cancel`) archive the Task's Session and its descendants through the API patch; the Session stays resumable and exportable by id but leaves the TUI and OpenChamber default lists (`opencode session list` still includes it). `--keep-session` on `decide`/`cancel` skips archiving and persists on the Task record. `retry --new-session` archives the superseded Session immediately; resuming an archived Session under a new Task unarchives it until that Task finishes. `verify`, `retry` and `continue_waiting` archive nothing. `archive [--dry-run]` sweeps finished Tasks and superseded Sessions idempotently; per-Session failures warn, record `session_archive_failed`, and are counted in the sweep summary, which still exits 0.

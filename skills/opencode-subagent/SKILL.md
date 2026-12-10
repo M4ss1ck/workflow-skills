@@ -112,6 +112,8 @@ delegate → wait → interpret the worker outcome → verify independently
    opencode-delegate wait  --any TASK1 TASK2       # several Tasks, one table
    ```
 
+   Any `TASK` argument also takes a Session id (such as the one in a linked Task's `background-result`) that belongs to exactly one Task.
+
    A model the user named goes in exactly as `--model provider/model`, plus `--save-default` the first time (tell them it is saved).
 
    `wait` returns when the attempt ends, the provider is silent past `--stall-seconds` (default 300), or the stream reports a provider error, so a long `--poll-timeout` is safe; set your shell timeout above it. Exit `3`: still running, poll again or `status TASK`. Exit `5`: running but silent; decide to keep waiting, inspect, or cancel rather than re-waiting at once. Silence is not proof of a hang. `wait --any` exits `0` once any Task is terminal, `3` while all run; per-Task state is in the table. Never abandon a running Task silently.

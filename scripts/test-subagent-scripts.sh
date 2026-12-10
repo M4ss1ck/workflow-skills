@@ -608,6 +608,41 @@ run_delegate "$oc" wait "$task" --poll-timeout 30 >/dev/null
 grep -q -- '--session ses_oc1 Use write-through caching.' "$stub_dir/opencode.args" \
   || fail "opencode: resume by session id did not reuse it: $(cat "$stub_dir/opencode.args")"
 
+# --- a Session id addresses its Task everywhere ------------------------------
+
+sid_task="$(STUB_SESSION=ses_sid run_delegate "$oc" start --json "session id task" | jq -r .task_id)"
+sid_td="$(taskdir_of "$sid_task")"
+run_delegate "$oc" wait "$sid_task" --poll-timeout 30 >/dev/null
+for op in status wait show attempts events logs; do
+  a="$(run_delegate "$oc" "$op" "$sid_task" --json 2>&1)"
+  b="$(run_delegate "$oc" "$op" ses_sid --json 2>&1)"
+  [ -n "$a" ] && [ "$a" = "$b" ] || fail "opencode: $op by session id differs from by task id: $b"
+done
+# retry and cancel by Session id act on the owning Task
+out="$(STUB_SLEEP=30 run_delegate "$oc" retry ses_sid --reason "session-id retry" "fix: again")"
+grep -q <<<"$out" "^TASK: $sid_task$" || fail "opencode: retry by session id hit the wrong task: $out"
+set +e; out="$(run_delegate "$oc" cancel ses_sid --keep-task --reason "session id cancel" 2>&1)"; rc=$?; set -e
+grep -q "Cancelled by the supervisor" <<<"$out" || fail "opencode: cancel by session id failed: $rc $out"
+jq -e '.state != "cancelled"' "$sid_td/task.json" >/dev/null || fail "opencode: cancel --keep-task closed the task"
+# a superseded Session resolves to the Task that owned it; none or several is exit 2
+sup="$(dirname "$sid_td")/task_zz_superseded"
+cp -r "$sid_td" "$sup"
+jq '.task_id = "task_zz_superseded" | .session_id = "ses_sup_new"' "$sup/task.json" >"$sup/t" && mv "$sup/t" "$sup/task.json"
+find "$sup/attempts" -name result.json -exec sh -c 'jq ".session_id = \"ses_sup_old\"" "$1" >"$1.t" && mv "$1.t" "$1"' _ {} \;
+out="$(run_delegate "$oc" status ses_sup_old --json 2>&1 || true)"
+jq -e '.task_id == "task_zz_superseded"' <<<"$out" >/dev/null || fail "opencode: superseded session hit the wrong task: $out"
+set +e; out="$(run_delegate "$oc" status ses_nobody 2>&1)"; rc=$?; set -e
+[ "$rc" -eq 2 ] && grep -q "unknown task or session: ses_nobody" <<<"$out" || fail "opencode: unknown session not exit 2: $rc $out"
+jq '.session_id = "ses_sid"' "$sup/task.json" >"$sup/t" && mv "$sup/t" "$sup/task.json"
+set +e; out="$(run_delegate "$oc" status ses_sid 2>&1)"; rc=$?; set -e
+[ "$rc" -eq 2 ] && grep -q "$sid_task" <<<"$out" && grep -q task_zz_superseded <<<"$out" \
+  || fail "opencode: ambiguous session not exit 2 naming both: $rc $out"
+rm -rf "$sup"
+run_delegate "$oc" verify ses_sid -- true >/dev/null
+jq -e '.outcome.verification == "passed"' "$sid_td/task.json" >/dev/null || fail "opencode: verify by session id not recorded"
+run_delegate "$oc" decide ses_sid accept --reason "session id form" >/dev/null || true  # exit mirrors the cancelled Attempt
+jq -e '.state == "accepted"' "$sid_td/task.json" >/dev/null || fail "opencode: decide by session id did not close the task"
+
 # --- acceptance --------------------------------------------------------------
 
 run_delegate "$oc" verify "$task" -- true >/dev/null
