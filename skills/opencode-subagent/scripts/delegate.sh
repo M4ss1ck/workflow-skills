@@ -43,6 +43,10 @@
 #                            explicit --model replaces it for later retries)
 #   --cwd DIR                working tree for the worker
 #   --resume SESSION_ID      continue a session (start/run)
+#   --link / --no-link       force or skip a linked Session for this launch
+#                            (start/run, retry --new-session); overrides
+#                            OPENCODE_SUBAGENT_LINK. --link fails (exit 2)
+#                            when nothing is linkable
 #   --new-session            retry without reusing the Task's OpenCode session (the old one is archived)
 #   --keep-session           decide/cancel: keep the Session visible instead of archiving it at finish
 #   --reason TEXT            why the supervisor is doing this (required: retry/reject/take_over)
@@ -58,6 +62,8 @@
 #   --reports-only           recover saved final reports without crash reconciliation
 #   --dry-run                archive: list Sessions that would be archived, patch none
 #   --json                   machine-readable output
+#   link-status              would a launch here link? (key, parent env,
+#                            service, OpenCode version; --json)
 #   --launched-by NAME       start/run: record who launched the Task (default: shell)
 #   --agent-id ID            start/run: the launcher's agent id (Claude Code mod)
 #
@@ -124,6 +130,8 @@ stall_key="OPENCODE_SUBAGENT_STALL_SECONDS"
 # the background service) or off (always standalone).
 link_key="OPENCODE_SUBAGENT_LINK"
 default_link="auto"
+# --link (on) / --no-link (off) for one launch; empty follows the key.
+link_flag=""
 default_stall_seconds=300
 # What --stall-seconds/the env asked for, kept before the conf fills it in, so
 # `config` can report a flag's value as such.
@@ -189,7 +197,7 @@ die() { echo "ERROR: $1" >&2; exit "${2:-2}"; }
 
 op=""
 case "${1:-}" in
-  start|run|retry|resume|status|wait|cancel|verify|decide|list|show|attempts|events|logs|recover|archive|policy|config)
+  start|run|retry|resume|status|wait|cancel|verify|decide|list|show|attempts|events|logs|recover|archive|policy|config|link-status)
     op="$1"; shift ;;
   help) usage; exit 0 ;;
 esac
@@ -201,6 +209,8 @@ while [ "$#" -gt 0 ]; do
     --cwd)          shift; cwd="${1:?--cwd requires a path}" ;;
     --resume)       shift; resume="${1:?--resume requires a session id}" ;;
     --new-session)  new_session=1 ;;
+    --link)         link_flag=on ;;
+    --no-link)      link_flag=off ;;
     --reason)       shift; reason="${1:?--reason requires text}" ;;
     --label)        shift; label="${1:?--label requires text}" ;;
     --launched-by)  shift; launched_by="${1:?--launched-by requires a name}" ;;
@@ -655,27 +665,117 @@ link_session_to_tree() {
   [ "$ok" = true ]
 }
 
-# Decide link_mode/link_reason/link_parent for a new Session under the
-# effective OPENCODE_SUBAGENT_LINK. Under off nothing is attempted or recorded.
-resolve_link() {
+# Linked Sessions need OpenCode 2.4: session.create with a parentID and
+# session.move, through `opencode api` on the background service.
+link_min_version="2.4"
+
+opencode_supports_link() {
+  local v="$1" maj min
+  maj="${v%%.*}"; min="${v#*.}"; min="${min%%.*}"
+  case "$maj$min" in ''|*[!0-9]*) return 1 ;; esac
+  [ "$maj" -gt 2 ] || { [ "$maj" -eq 2 ] && [ "$min" -ge 4 ]; }
+}
+
+# probe_service ID -> found | not_found | unreachable. A 404 / NotFound reply
+# proves the service answered; anything else (no reply, refused, garbage) is
+# treated as the service being out of reach.
+probe_service() {
+  local out err rc=0
+  err="$(mktemp)"
+  out="$(opencode api session.get --param "sessionID=$1" 2>"$err")" || rc=$?
+  if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.data // . | select(type == "object" and .id != null)' >/dev/null 2>&1; then
+    rm -f "$err"; echo found; return 0
+  fi
+  out="$out $(cat "$err")"; rm -f "$err"
+  case "$out" in *NotFound*|*"HTTP 404"*) echo not_found ;; *) echo unreachable ;; esac
+}
+
+# Why a new Session here cannot be linked, or nothing when it can.
+link_unavailable_reason() {
+  local v="${opencode_cli_version:-$(opencode_version)}"
+  opencode_supports_link "$v" || { echo unsupported_opencode; return 0; }
+  [ -n "${OPENCODE_SESSION_ID:-}" ] || { echo no_parent_env; return 0; }
+  valid_session_id "$OPENCODE_SESSION_ID" || { echo parent_not_found; return 0; }
+  case "$(probe_service "$OPENCODE_SESSION_ID")" in
+    found) ;;
+    not_found) echo parent_not_found ;;
+    *) echo service_unreachable ;;
+  esac
+}
+
+# The effective setting: the --link/--no-link flag, else the key, validated.
+link_setting() {
   local setting source
-  link_mode="standalone"; link_reason=""; link_parent=""
+  case "$link_flag" in on) echo auto; return 0 ;; off) echo off; return 0 ;; esac
   setting="$(conf_get "$link_key")"
   setting="${setting:-$default_link}"
   case "$setting" in
-    auto) ;;
-    off) return 0 ;;
+    auto|off) echo "$setting" ;;
     *)
       source="$(conf_get_from "$link_key")"
       die "invalid $link_key in ${source:-$conf_file}: $setting (want auto|off)"
       ;;
   esac
-  if [ -z "${OPENCODE_SESSION_ID:-}" ]; then link_reason="no_parent_env"; return 0; fi
-  if ! provider_service_session "$OPENCODE_SESSION_ID" >/dev/null; then
-    link_reason="parent_not_found"; return 0
+}
+
+# Decide link_mode/link_reason/link_parent for a new Session. Under off (key or
+# --no-link) nothing is attempted or recorded; under --link a fallback is a
+# usage error naming the reason, never a silent standalone run.
+resolve_link() {
+  local setting
+  link_mode="standalone"; link_reason=""; link_parent=""
+  setting="$(link_setting)" || exit 2
+  [ "$setting" = auto ] || return 0
+  link_reason="$(link_unavailable_reason)"
+  if [ -n "$link_reason" ]; then
+    [ "$link_flag" != on ] \
+      || die "--link: this launch cannot be linked: $link_reason (see: delegate.sh link-status)"
+    return 0
   fi
   link_mode="linked"
   link_parent="$OPENCODE_SESSION_ID"
+}
+
+do_link_status() {
+  local value src setting version supported=false parent_env=false service="not_checked" reason="" would=false
+  IFS=$'\x1f' read -r value src <<<"$(config_entry "$link_key" "$default_link")"
+  setting="$(link_setting)" || exit 2
+  if command -v opencode >/dev/null 2>&1; then version="$(opencode_version)"; else version=""; fi
+  ! opencode_supports_link "$version" || supported=true
+  [ -z "${OPENCODE_SESSION_ID:-}" ] || parent_env=true
+  if [ "$setting" = off ]; then
+    reason="off"
+  else
+    if [ -n "$version" ] && [ "$supported" = true ]; then
+      case "$(probe_service "${OPENCODE_SESSION_ID:-ses_link_status_probe}")" in
+        unreachable) service=unreachable ;;
+        found) service=reachable ;;
+        *) service=reachable; [ "$parent_env" = false ] || service=reachable_parent_not_found ;;
+      esac
+    fi
+    if [ "$supported" != true ]; then reason=unsupported_opencode
+    elif [ "$parent_env" != true ]; then reason=no_parent_env
+    elif [ "$service" = unreachable ]; then reason=service_unreachable
+    elif [ "$service" = reachable_parent_not_found ]; then reason=parent_not_found
+    else would=true
+    fi
+  fi
+  if [ "$json_out" -eq 1 ]; then
+    jq -n --arg k "$link_key" --arg v "$value" --arg s "${src:-default}" --arg f "$link_flag" \
+      --argjson pe "$parent_env" --arg svc "$service" --arg ver "$version" --argjson sup "$supported" \
+      --arg min "$link_min_version" --argjson w "$would" --arg r "$reason" \
+      '{key: $k, value: $v, source: $s, flag: (if $f == "" then null else $f end),
+        parent_env: $pe, service: $svc,
+        opencode_version: (if $ver == "" then null else $ver end), min_version: $min, version_ok: $sup,
+        would_link: $w, reason: (if $r == "" then null else $r end)}'
+  else
+    if [ "$would" = true ]; then echo "link: linked (new Sessions nest under $OPENCODE_SESSION_ID)"
+    else echo "link: standalone ($reason)"; fi
+    echo "$link_key: $value (${src:-default})$(case "$link_flag" in on) echo ", overridden by --link" ;; off) echo ", overridden by --no-link" ;; esac)"
+    echo "OPENCODE_SESSION_ID: $([ "$parent_env" = true ] && echo set || echo unset)"
+    echo "service: $service"
+    echo "opencode: ${version:-not found} (linked needs >= $link_min_version)"
+  fi
 }
 
 # Record the link decision on a fresh Task (caller holds the lock).
@@ -1737,6 +1837,8 @@ do_launch() {
   # A Session resumed into a new Task keeps the server it was created on: a
   # linked one stays linked. A new Session follows OPENCODE_SUBAGENT_LINK.
   local resumed="$resume" prior
+  [ -z "$resume" ] || [ -z "$link_flag" ] \
+    || die "--link/--no-link choose the server for a new Session; --resume keeps its Session's own"
   if [ -n "$resume" ]; then
     link_mode="standalone"; link_reason=""; link_parent=""
     prior="$(session_owner_task "$resume")"
@@ -1756,8 +1858,10 @@ do_launch() {
   local adir sid="" tree="${cwd:-$PWD}"
   if [ "$link_mode" = linked ] && [ -z "$resume" ]; then
     oc_flags=()
+    local link_parent_was="$link_parent"
     if ! sid="$(create_linked_session "$task_dir" "$link_parent" "$agent_name $task_id/attempt_001")"; then
       link_mode="standalone"; link_reason="create_failed"; link_parent=""; sid=""
+      echo "WARNING: could not create a linked session under $link_parent_was; task $task_id runs standalone (create_failed)" >&2
       oc_flags=(--standalone)
     fi
   fi
@@ -1815,6 +1919,13 @@ do_retry() {
 
   preflight
 
+  # --link/--no-link pick the server of the new Session this retry creates.
+  if [ -n "$link_flag" ]; then
+    [ "$new_session" -eq 1 ] && [ -z "$resume" ] \
+      || die "--link/--no-link on retry need --new-session (a reused Session keeps its server)"
+    resolve_link
+  fi
+
   local prev index session adir prev_session explicit_resume superseded
   lock_acquire "$task_dir"
   ! task_is_terminal "$task_dir" \
@@ -1835,7 +1946,13 @@ do_retry() {
   superseded=""
   if [ -n "$prev_session" ] && [ "$session" != "$prev_session" ]; then superseded="$prev_session"; fi
 
-  # A new Session for a linked Task is a new linked child of the same parent.
+  # A new Session for a linked Task is a new linked child of the same parent,
+  # unless --link/--no-link re-decided it above. The superseded Session stays
+  # on the server it was created on: a linked one is never archived, a
+  # standalone one is archived through --standalone.
+  local prev_server
+  prev_server="$(json_read "$task_dir/task.json" '.link // "standalone"')"
+  [ -z "$link_flag" ] || record_link "$task_dir"
   use_task_server "$task_dir"
   local link_parent_id
   if [ -z "$session" ] && task_linked "$task_dir"; then
@@ -1868,8 +1985,11 @@ do_retry() {
   lock_release
   # The superseded Session's purpose ended with the decision to replace it, so
   # archive it now instead of leaving it listed for the Task's remaining life.
-  if [ -n "$superseded" ]; then
+  if [ -n "$superseded" ] && [ "$prev_server" != linked ]; then
+    local cur_flags=(${oc_flags[@]+"${oc_flags[@]}"})
+    oc_flags=(--standalone)
     set_session_archived "$task_dir" "$superseded" true || true
+    oc_flags=(${cur_flags[@]+"${cur_flags[@]}"})
   fi
   # A different Session explicitly resumed into this Task is in use again.
   if [ -n "$explicit_resume" ] && [ "$explicit_resume" != "$prev_session" ]; then
@@ -2480,5 +2600,6 @@ case "$op" in
   archive)  do_archive ;;
   policy)   do_policy ;;
   config)   do_config ;;
+  link-status) do_link_status ;;
   *)        die "unknown operation: $op" ;;
 esac

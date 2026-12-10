@@ -33,7 +33,7 @@ run_delegate() {
   STUB_EXPORT_FAIL="${STUB_EXPORT_FAIL:-0}" \
   STUB_API_FAIL="${STUB_API_FAIL:-0}" \
   STUB_STREAM_ERROR="${STUB_STREAM_ERROR:-}" \
-  STUB_VERSION="${STUB_VERSION:-2.0.16}" \
+  STUB_VERSION="${STUB_VERSION:-2.4.6}" \
   STUB_SILENT_SLEEP="${STUB_SILENT_SLEEP:-0}" \
   STUB_SESSION="${STUB_SESSION:-ses_oc1}" \
   STUB_STEPS="${STUB_STEPS:-1}" \
@@ -77,7 +77,7 @@ launch_and_wait() {
 cat >"$stub_dir/opencode" <<'STUB'
 #!/usr/bin/env bash
 if [ "${1:-}" = "--version" ]; then
-  echo "opencode v${STUB_VERSION:-2.0.16}"
+  echo "opencode v${STUB_VERSION:-2.4.6}"
   exit 0
 fi
 store_of() { printf '%s/sessions/%s.jsonl' "$STUB_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9_' '_')"; }
@@ -452,11 +452,11 @@ grep -qx 'do the thing' "$td/attempts/attempt_001/request.md" \
 # the Task is created with its own durable state and an append-only history
 jq -e '.task_id == "'"$task"'" and .attempt_count == 1 and .current_attempt == "attempt_001"' \
   "$td/task.json" >/dev/null || fail "opencode: task.json wrong: $(cat "$td/task.json")"
-jq -e '.opencode_version == "2.0.16"' "$td/attempts/attempt_001/meta.json" >/dev/null \
+jq -e '.opencode_version == "2.4.6"' "$td/attempts/attempt_001/meta.json" >/dev/null \
   || fail "opencode: exact CLI version was not persisted with the attempt"
 jq -e '.type == "task_created" and .seq == 1' <(head -1 "$td/events.jsonl") >/dev/null \
   || fail "opencode: first event is not task_created"
-jq -e 'select(.type == "attempt_started") | .opencode_version == "2.0.16"' "$td/events.jsonl" >/dev/null \
+jq -e 'select(.type == "attempt_started") | .opencode_version == "2.4.6"' "$td/events.jsonl" >/dev/null \
   || fail "opencode: attempt_started event omitted the exact CLI version"
 
 # the dedicated worker agent is installed where opencode can resolve it
