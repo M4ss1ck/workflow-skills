@@ -25,6 +25,10 @@ sys.dont_write_bytecode = True  # keep __pycache__ out of the skill directory
 sys.path.insert(0, SCRIPTS)
 import routing  # noqa: E402
 
+# doctor() asks delegate.sh link-status, which probes the OpenCode service;
+# unit tests pass this instead so they stay deterministic.
+FAKE_LINK = lambda: {"would_link": False, "reason": "no_parent_env"}  # noqa: E731
+
 REVISION = routing.skill_revision()
 BASH = shutil.which("bash")
 
@@ -334,13 +338,35 @@ class RepoConfig(Env):
         old = os.getcwd()
         os.chdir(root)
         try:
-            report = routing.doctor(self.store, home=os.path.join(self.tmp, "home"))
+            report = routing.doctor(self.store, home=os.path.join(self.tmp, "home"), link=FAKE_LINK)
         finally:
             os.chdir(old)
         conf = self.conf_path(root)
         self.assertEqual(report["warnings"], [f"{conf}: {routing.RETENTION_KEY} is global only; ignored",
                                               f"{conf}: unknown key OPENCODE_SUBAGENT_NOPE; ignored"])
 
+
+    def test_doctor_reports_linked_sessions(self):
+        report = routing.doctor(self.store, home=os.path.join(self.tmp, "home"), link=FAKE_LINK)
+        self.assertEqual(report["link"], FAKE_LINK())
+        report = routing.doctor(self.store, home=os.path.join(self.tmp, "home"), link=lambda: {"error": "boom"})
+        self.assertIn("could not check linked Sessions: boom", report["warnings"])
+
+    def test_link_status_runs_delegate(self):
+        # No opencode on PATH: answered without a probe, from delegate.sh itself.
+        old = os.environ.copy()
+        os.environ.update(PATH="/usr/bin:/bin", XDG_CONFIG_HOME=os.path.join(self.tmp, "cfg"))
+        os.environ.pop("OPENCODE_SESSION_ID", None)
+        try:
+            if shutil.which("opencode"):
+                self.skipTest("opencode in /usr/bin")
+            status = routing.link_status()
+        finally:
+            os.environ.clear()
+            os.environ.update(old)
+        self.assertEqual((status["would_link"], status["reason"], status["opencode_version"], status["service"]),
+                         (False, "unsupported_opencode", None, "not_checked"))
+        self.assertEqual((status["key"], status["value"], status["source"]), ("OPENCODE_SUBAGENT_LINK", "auto", "default"))
 
 class Decide(unittest.TestCase):
     """The policy precedence table, row by row."""
@@ -1407,6 +1433,15 @@ class Entrypoint(Env):
 
     def run_route(self, argv, stdin="", env_extra=None, via=DELEGATE, cwd="/"):
         env = dict(os.environ, **(env_extra or {}))
+        # route doctor runs delegate.sh link-status: a real opencode would probe
+        # (or start) the background service. Shadow it with one that has no version.
+        nooc = os.path.join(self.tmp, "no-opencode")
+        if not os.path.isdir(nooc):
+            os.makedirs(nooc)
+            with open(os.path.join(nooc, "opencode"), "w") as f:
+                f.write("#!/bin/sh\nexit 1\n")
+            os.chmod(os.path.join(nooc, "opencode"), 0o755)
+        env["PATH"] = nooc + ":" + env.get("PATH", "")
         return subprocess.run([BASH, via] + argv if via.endswith(".sh") else [via] + argv,
                               input=stdin, capture_output=True, text=True, env=env, cwd=cwd)
 
@@ -1522,6 +1557,7 @@ class Entrypoint(Env):
         self.run_route(["route", "hook"], stdin=json.dumps({"hook_event_name": "UserPromptSubmit", "session_id": "d", "prompt": "hi"}),
                        env_extra=dict(env, PATH=path))
         report = json.loads(self.run_route(["route", "doctor", "--json"], env_extra=dict(env, PATH=path)).stdout)
+        self.assertEqual((report["link"]["would_link"], report["link"]["reason"]), (False, "unsupported_opencode"))
         self.assertEqual(report["command"]["status"], "match")
         self.assertEqual(report["hosts"]["claude"]["status"], "active-observed")
 
@@ -1552,14 +1588,14 @@ class Entrypoint(Env):
         os.makedirs(os.path.join(home, ".claude", "plugins"))
         with open(os.path.join(home, ".claude", "plugins", "installed_plugins.json"), "w") as f:
             json.dump({"plugins": {"workflow-skills@x": [{"installPath": os.path.dirname(plugin)}]}}, f)
-        report = routing.doctor(self.store, home)
+        report = routing.doctor(self.store, home, link=FAKE_LINK)
         self.assertEqual(report["hosts"]["claude"]["registrations"][1]["missing_events"], [])
         with open(os.path.join(plugin, "hooks.json")) as f:
             stale = json.load(f)
         del stale["hooks"]["PostToolUse"]
         with open(os.path.join(plugin, "hooks.json"), "w") as f:
             json.dump(stale, f)
-        report = routing.doctor(self.store, home)
+        report = routing.doctor(self.store, home, link=FAKE_LINK)
         self.assertIn("claude: the plugin hook registration lacks PostToolUse; update the plugin", report["problems"])
         self.assertEqual(report["hosts"]["claude"]["registrations"][0]["missing_events"], ["PostToolUse"])
         self.assertEqual(report["hosts"]["codex"]["registrations"][0]["missing_events"], [])

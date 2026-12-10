@@ -1408,7 +1408,20 @@ def host_registrations(home):
     return found
 
 
-def doctor(store=None, home=None):
+def link_status():
+    """What a launch from here would do about linked Sessions, from the one
+    authority (delegate.sh link-status). Never raises: a failure is reported."""
+    script = os.path.join(skill_dir(), "scripts", "delegate.sh")
+    try:
+        out = subprocess.run(["bash", script, "link-status", "--json"], capture_output=True, text=True, timeout=20)
+        if out.returncode != 0:
+            raise ValueError((out.stderr.strip().splitlines() or ["no output"])[-1])
+        return json.loads(out.stdout)
+    except (OSError, ValueError, subprocess.SubprocessError) as e:
+        return {"error": str(e)}
+
+
+def doctor(store=None, home=None, link=None):
     store = store or Store()
     home = home or os.path.expanduser("~")
     report = {
@@ -1443,6 +1456,9 @@ def doctor(store=None, home=None):
             cmd["status"] = "broken"
             report["problems"].append(f"opencode-delegate on PATH does not run `route identity`: {e}")
     report["command"] = cmd
+    report["link"] = (link or link_status)()
+    if "error" in report["link"]:
+        report["warnings"].append(f"could not check linked Sessions: {report['link']['error']}")
 
     try:
         with store:
