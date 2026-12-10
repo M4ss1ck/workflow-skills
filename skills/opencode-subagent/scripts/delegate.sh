@@ -1188,7 +1188,7 @@ do_run() {
   local baseline="$dir/provider-baseline.json" export_file="$dir/provider-export.json.tmp"
   local baseline_ready=0 runner_pid="" provider_complete=0 exit_code announced_session=0
   local work_ok=1 raw_size last_size=-1 tick=0
-  local transport worker class action session_title linked=0 service_lost=0
+  local transport worker class action session_title linked=0 service_lost=0 misses=0
   session_title="$agent_name $(basename "$tdir")/$attempt"
   printf '%s\n' "${BASHPID:-$$}" >"$dir/pid"
   persist_process_identity "$dir/process.json" "${BASHPID:-$$}"
@@ -1275,8 +1275,11 @@ do_run() {
     while kill -0 "$runner_pid" 2>/dev/null; do
       # A linked worker lives in the shared service: if the service dies, the
       # Attempt ends now as infrastructure instead of waiting for a stall.
-      if [ "$linked" -eq 1 ] && [ -n "$session" ] \
-        && [ "$(probe_service "$session")" = "unreachable" ]; then
+      # Two misses in a row, so one slow probe does not kill a healthy worker.
+      if [ "$linked" -eq 1 ] && [ -n "$session" ]; then
+        if [ "$(probe_service "$session")" = "unreachable" ]; then misses=$((misses + 1)); else misses=0; fi
+      fi
+      if [ "$misses" -ge 2 ]; then
         service_lost=1
         kill -TERM -- "-$runner_pid" 2>/dev/null || kill -TERM "$runner_pid" 2>/dev/null || true
         sleep 0.5
