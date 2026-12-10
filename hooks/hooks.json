@@ -1,5 +1,8 @@
 {
   "description": "workflow-skills: route native agent delegation through a recorded opencode-subagent decision.",
+  "modules": [
+    "./mod/register.js"
+  ],
   "hooks": {
     "UserPromptSubmit": [
       {
