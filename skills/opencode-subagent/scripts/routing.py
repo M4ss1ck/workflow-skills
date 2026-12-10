@@ -322,6 +322,12 @@ def is_mod_agent(tool, operation, tool_input):
             and tool_input.get("subagent_type") in MOD_AGENT_TYPES)
 
 
+def same_type(ran, asked):
+    """The host may report a mod type with or without its plugin prefix."""
+    strip = lambda t: t[len("workflow-skills:"):] if isinstance(t, str) and t in MOD_AGENT_TYPES[2:] else t
+    return ran == asked or (asked in MOD_AGENT_TYPES and strip(ran) == strip(asked))
+
+
 def is_readonly_agent(tool, operation, tool_input, patterns):
     """Only a new agent of a named read-only type: a continuation names an
     agent instance, whose type the hook cannot see."""
@@ -686,7 +692,7 @@ def route_preview(policy, authorization="none"):
     return ", ".join(parts)
 
 
-def denial_text(proposal_id, operation, revision, policy):
+def denial_text(proposal_id, operation, revision, policy, mod=False):
     what = "create a native agent" if operation == "create" else "give an existing native agent more work"
     plain, asked = route_preview(policy), route_preview(policy, "user")
     routes = (f"Under policy {policy} that routes {plain}" if plain == asked else
@@ -705,7 +711,17 @@ def denial_text(proposal_id, operation, revision, policy):
         "Route native: repeat this call once; the hook runs it exactly as first submitted. Any other route: do not "
         "repeat it. Never review your own work instead: if no reviewer can run, say no independent review ran. "
         "Details: the opencode-subagent skill."
-    )
+    ) + (MOD_HINT if mod else "")
+
+
+# Only where the mod is loaded: Claude Code exports CLAUDE_PLUGIN_ROOT to a
+# plugin's hook processes, never to settings (installer-registered) hooks.
+MOD_HINT = (" Preferred native path: the subagent types opencode-worker (implementation) and opencode-researcher "
+            "(research, review) run in OpenCode with no decision to record.")
+
+
+def mod_loaded(host):
+    return host == "claude" and bool(os.environ.get("CLAUDE_PLUGIN_ROOT"))
 
 
 def handle_hook(payload, host_flag, store):
@@ -792,6 +808,18 @@ def pre_tool_use(payload, host, session, store):
     # policy. A call with no usable cwd reads the process directory's config.
     cwd = payload_cwd(payload)
     policy = read_policy(cwd)
+    if policy == "off" and host == "claude" and is_mod_agent(tool, WORK_TOOLS[tool][0], tool_input):
+        # The mod's types are OpenCode Tasks: a repo that opted out stays out,
+        # even if the mod itself failed to load and could not refuse.
+        output = pre_tool_output("deny", f"opencode-subagent policy is off in this repo, so the "
+                                 f"{tool_input.get('subagent_type')} subagent (an OpenCode Task) cannot run. Use a "
+                                 "native subagent type or work locally.")
+        store.audit(event="deny", session=key, tool=tool, reason="policy_off_mod_agent")
+        if tool_use_id:
+            session["tool_uses"][tool_use_id] = {"time": now(), "proposal": None, "output": output}
+        prune_session(session)
+        store.save_session(session)
+        return output
     if policy == "off":
         # Off disables OpenCode only: native subagents run ungated (ADR 0001).
         # No decision rather than an allow, so the host's own permission rules
@@ -827,6 +855,9 @@ def pre_tool_use(payload, host, session, store):
     # elsewhere would throw away the context it built. The id is remembered
     # only once the host ran the exempted call (post_tool_use).
     if host == "claude" and is_mod_agent(tool, operation, tool_input):
+        # Its id is registered like a read-only agent's, so follow-ups by id pass.
+        if tool_use_id:
+            session.setdefault("readonly_uses", {})[tool_use_id] = now()
         store.audit(event="allow_mod_agent", session=key, tool=tool,
                     subagent_type=tool_input.get("subagent_type"), target=target)
         prune_session(session)
@@ -903,7 +934,7 @@ def pre_tool_use(payload, host, session, store):
         "runtime": runtime, "runtime_path": self_path(),
         "transcript_path": payload.get("transcript_path") if isinstance(payload.get("transcript_path"), str) else "",
     }
-    output = pre_tool_output("deny", denial_text(proposal_id, operation, skill_revision(), policy))
+    output = pre_tool_output("deny", denial_text(proposal_id, operation, skill_revision(), policy, mod_loaded(host)))
     store.audit(event="deny", session=key, proposal=proposal_id, tool=tool, reason="needs_decision")
     return remember(output, proposal_id)
 
@@ -961,8 +992,9 @@ def post_tool_use(payload, host, store):
             agent_id = response.get("agentId")
             ran = response.get("agentType", tool_input.get("subagent_type"))
             # Re-check what ran: another PreToolUse hook may have rewritten the input.
-            if not (is_readonly_agent(tool, "create", tool_input, readonly_agents(payload_cwd(payload)))
-                    and ran == tool_input.get("subagent_type")):
+            if not ((is_readonly_agent(tool, "create", tool_input, readonly_agents(payload_cwd(payload)))
+                     or is_mod_agent(tool, "create", tool_input))
+                    and same_type(ran, tool_input.get("subagent_type"))):
                 store.audit(event="readonly_not_registered", session=key, tool_use_id=tool_use_id, reason="type changed")
                 store.save_session(session)
                 return

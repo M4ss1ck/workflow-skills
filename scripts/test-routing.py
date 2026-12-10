@@ -6,6 +6,7 @@ No model, network or host CLI calls. Run: python3 scripts/test-routing.py
 
 import argparse
 import concurrent.futures
+import hashlib
 import json
 import os
 import re
@@ -1151,6 +1152,34 @@ class ReadOnlyAgents(Env):
         events = [json.loads(l) for l in open(os.path.join(self.store.root, "audit.jsonl"))]
         self.assertEqual(sum(1 for e in events if e["event"] == "allow_mod_agent"), 4)
 
+    def test_policy_off_denies_the_mod_agent_types_only(self):
+        self.set_policy("off")
+        for kind in routing.MOD_AGENT_TYPES:
+            with self.subTest(kind):
+                out = self.call(tool_input={"prompt": "fix", "subagent_type": kind})
+                self.assertEqual(self.decision(out), "deny")
+                self.assertIn("policy is off", out["hookSpecificOutput"]["permissionDecisionReason"])
+        self.assertIsNone(self.call(tool_input={"prompt": "x", "subagent_type": "general-purpose"}))
+        self.assertIsNone(self.call(tool="SendMessage", tool_input={"to": "x", "message": "m"}))
+
+    def test_denial_names_the_mod_types_only_under_the_plugin(self):
+        frozen = routing.denial_text("claude:s-1", "create", "abc123", "explicit")
+        self.assertEqual(hashlib.sha256(frozen.encode()).hexdigest()[:16], "77f51df3197a5391")
+        old = os.environ.pop("CLAUDE_PLUGIN_ROOT", None)
+        try:
+            plain = self.call(tool_input={"prompt": "x", "subagent_type": "general-purpose"})
+            os.environ["CLAUDE_PLUGIN_ROOT"] = self.tmp
+            hinted = self.call(tool_input={"prompt": "y", "subagent_type": "general-purpose"})
+        finally:
+            os.environ.pop("CLAUDE_PLUGIN_ROOT", None)
+            if old is not None:
+                os.environ["CLAUDE_PLUGIN_ROOT"] = old
+        plain, hinted = (o["hookSpecificOutput"]["permissionDecisionReason"] for o in (plain, hinted))
+        self.assertNotIn("opencode-worker", plain)
+        self.assertTrue(plain.endswith("Details: the opencode-subagent skill."))
+        self.assertTrue(hinted.endswith(routing.MOD_HINT))
+        self.assertIn("opencode-worker", routing.MOD_HINT)
+
     def test_a_readonly_call_never_spends_an_open_grant(self):
         pid = self.grant_native(tool_input={"prompt": "implement it", "subagent_type": "general-purpose"})
         self.assertIsNone(self.call(tool_input={"prompt": "look", "subagent_type": "Explore"}))
@@ -1224,6 +1253,23 @@ class ReadOnlyFollowUps(Env):
         self.assertIsNone(self.by_id(AGENT_ID))
         self.assertEqual(self.decision(self.by_id(OTHER_ID)), "deny")
         self.assertEqual([e["agent"] for e in self.audit_events("readonly_registered")], [AGENT_ID])
+
+    def test_a_mod_agent_follow_up_passes_by_id_only(self):
+        for i, kind in enumerate(routing.MOD_AGENT_TYPES):
+            with self.subTest(kind):
+                agent_id = f"a{i:016x}"
+                self.launch(f"tu-m{i}", {"prompt": "fix", "subagent_type": kind}, agent_id)
+                self.assertIsNone(self.by_id(agent_id))
+        named = {"to": "fixer", "recipient": "fixer", "message": "and the lexer?"}
+        self.assertEqual(self.decision(self.call(tool="SendMessage", tool_input=named)), "deny")
+        # Prefix reported differently by the host still registers; another type does not.
+        tu = {"prompt": "fix", "subagent_type": "opencode-worker"}
+        self.assertIsNone(self.call(tool_input=tu, tool_use_id="tu-p"))
+        self.post("tu-p", tu, "a" + "b" * 16, response={"agentId": "a" + "b" * 16, "agentType": "workflow-skills:opencode-worker"})
+        self.assertIsNone(self.by_id("a" + "b" * 16))
+        self.assertIsNone(self.call(tool_input=tu, tool_use_id="tu-q"))
+        self.post("tu-q", tu, "a" + "c" * 16, response={"agentId": "a" + "c" * 16, "agentType": "general-purpose"})
+        self.assertEqual(self.decision(self.by_id("a" + "c" * 16)), "deny")
 
     def test_a_follow_up_by_id_passes_after_a_foreground_run(self):
         self.launch(background=False)
