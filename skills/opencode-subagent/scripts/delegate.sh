@@ -2053,6 +2053,22 @@ do_retry() {
   [ -z "$link_flag" ] || record_link "$task_dir"
   use_task_server "$task_dir"
   local link_parent_id
+  # The original parent is gone (deleted chat): nest under the current caller
+  # when it can be linked, else run standalone with link_fallback recorded.
+  if [ -z "$session" ] && [ -z "$link_flag" ] && task_linked "$task_dir"; then
+    link_parent_id="$(json_read "$task_dir/task.json" '.parent_session_id // ""')"
+    if [ "$(probe_service "$link_parent_id")" = not_found ]; then
+      resolve_link
+      if [ "$link_mode" != linked ] || [ "$link_parent" = "$link_parent_id" ]; then
+        link_mode="standalone"; link_parent=""; link_reason="parent_not_found"
+      fi
+      event_append "$task_dir" link_parent_gone \
+        "$(jq -c -n --arg o "$link_parent_id" --arg n "$link_parent" \
+          '{parent_session_id: $o, new_parent_session_id: (if $n == "" then null else $n end)}')"
+      record_link "$task_dir"
+      use_task_server "$task_dir"
+    fi
+  fi
   if [ -z "$session" ] && task_linked "$task_dir"; then
     link_parent_id="$(json_read "$task_dir/task.json" '.parent_session_id // ""')"
     session="$(create_linked_session "$task_dir" "$link_parent_id" "$agent_name $task_id/$(attempt_id_for "$index")")" \
