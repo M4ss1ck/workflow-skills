@@ -309,6 +309,19 @@ def repo_conf_warnings(cwd=None):
     return warnings
 
 
+# Subagent types of the workflow-skills Claude Code mod (hooks/mod/register.js).
+# Each one already is an opencode-delegate Task, so routing it again would send
+# OpenCode-bound work back to OpenCode as a shell command.
+MOD_AGENT_TYPES = ("opencode-worker", "opencode-researcher",
+                   "workflow-skills:opencode-worker", "workflow-skills:opencode-researcher")
+
+
+def is_mod_agent(tool, operation, tool_input):
+    """A new agent of one of the mod's own types (a create; follow-ups stay gated)."""
+    return (operation == "create" and tool in READONLY_CREATE_TOOLS
+            and tool_input.get("subagent_type") in MOD_AGENT_TYPES)
+
+
 def is_readonly_agent(tool, operation, tool_input, patterns):
     """Only a new agent of a named read-only type: a continuation names an
     agent instance, whose type the hook cannot see."""
@@ -813,6 +826,12 @@ def pre_tool_use(payload, host, session, store):
     # Follow-up messages to a read-only agent pass too, by id: routing them
     # elsewhere would throw away the context it built. The id is remembered
     # only once the host ran the exempted call (post_tool_use).
+    if host == "claude" and is_mod_agent(tool, operation, tool_input):
+        store.audit(event="allow_mod_agent", session=key, tool=tool,
+                    subagent_type=tool_input.get("subagent_type"), target=target)
+        prune_session(session)
+        store.save_session(session)
+        return None
     exempt_create = is_readonly_agent(tool, operation, tool_input, readonly)
     session.pop("readonly_agents", None)  # names remembered before follow-ups went id-only
     if operation == "create" and not exempt_create:

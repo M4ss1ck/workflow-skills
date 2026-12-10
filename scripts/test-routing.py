@@ -1139,6 +1139,18 @@ class ReadOnlyAgents(Env):
         events = [json.loads(l) for l in open(os.path.join(self.store.root, "audit.jsonl"))]
         self.assertEqual(sum(1 for e in events if e["event"] == "allow_readonly"), 5)
 
+    def test_the_mod_agent_types_pass_and_spend_no_grant(self):
+        for kind in ("other:opencode-worker", "opencode-worker-x"):
+            with self.subTest(kind):
+                self.assertEqual(self.decision(self.call(tool_input={"prompt": "x", "subagent_type": kind})), "deny")
+        pid = self.grant_native(tool_input={"prompt": "implement it", "subagent_type": "general-purpose"})
+        for kind in routing.MOD_AGENT_TYPES:
+            with self.subTest(kind):
+                self.assertIsNone(self.call(tool_input={"prompt": "fix it", "subagent_type": kind}))
+        self.assertEqual(routing.show(pid, self.store)["status"], "granted")
+        events = [json.loads(l) for l in open(os.path.join(self.store.root, "audit.jsonl"))]
+        self.assertEqual(sum(1 for e in events if e["event"] == "allow_mod_agent"), 4)
+
     def test_a_readonly_call_never_spends_an_open_grant(self):
         pid = self.grant_native(tool_input={"prompt": "implement it", "subagent_type": "general-purpose"})
         self.assertIsNone(self.call(tool_input={"prompt": "look", "subagent_type": "Explore"}))
