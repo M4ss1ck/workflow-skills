@@ -682,7 +682,12 @@ opencode_supports_link() {
 probe_service() {
   local out err rc=0
   err="$(mktemp)"
-  out="$(opencode api session.get --param "sessionID=$1" 2>"$err")" || rc=$?
+  # Bounded: a CLI that cannot reach its service may try to start one and hang.
+  if command -v timeout >/dev/null 2>&1; then
+    out="$(timeout "${OPENCODE_SUBAGENT_PROBE_TIMEOUT:-15}" opencode api session.get --param "sessionID=$1" 2>"$err")" || rc=$?
+  else
+    out="$(opencode api session.get --param "sessionID=$1" 2>"$err")" || rc=$?
+  fi
   if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.data // . | select(type == "object" and .id != null)' >/dev/null 2>&1; then
     rm -f "$err"; echo found; return 0
   fi

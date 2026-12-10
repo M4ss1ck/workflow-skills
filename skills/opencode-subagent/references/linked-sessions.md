@@ -7,12 +7,27 @@ At launch, under the effective `OPENCODE_SUBAGENT_LINK` (global `subagents.conf`
 | Setting | Condition | Result | `link_fallback_reason` |
 |---|---|---|---|
 | `off` | any | standalone, no link attempted, no event | `null` |
+| `auto` | OpenCode older than 2.4 (or its version is unreadable) | standalone | `unsupported_opencode` |
 | `auto` | `OPENCODE_SESSION_ID` unset | standalone | `no_parent_env` |
-| `auto` | `session.get` on the background service fails | standalone | `parent_not_found` |
-| `auto` | `session.create` fails | standalone | `create_failed` |
+| `auto` | the service answers `session.get` with an HTTP error (404, 400) | standalone | `parent_not_found` |
+| `auto` | `session.get` gets no HTTP reply (service down, refused, wrong state dir) | standalone | `service_unreachable` |
+| `auto` | `session.create` fails | standalone, with a stderr warning | `create_failed` |
 | `auto` | parent found, child created | linked | `null` |
 
+The checks run in that order; the first that fails names the reason. Each fallback writes `link_fallback_reason` on the Task and a `link_fallback` event.
+
+**Per-launch flags.** `--link` and `--no-link` override the key for one launch: `start`, `run`, and `retry --new-session`.
+
+- `--no-link`: standalone, nothing attempted, no fallback recorded (same as `off`).
+- `--link`: linked even under `off`. When nothing is linkable (`unsupported_opencode`, `no_parent_env`, `parent_not_found`, `service_unreachable`) it is a usage error, exit 2, naming the reason, and no Task is created. `create_failed` happens after the Task exists, so it still falls back, recorded and warned.
+- Both are usage errors with `--resume` (a resumed Session keeps its server) and on a `retry` without `--new-session`.
+- `retry --new-session --link` turns a standalone Task linked; its old standalone Session is archived through `--standalone`. `retry --new-session --no-link` turns a linked Task standalone; its linked Sessions stay in `linked_sessions` on the Task and are never archived.
+
 A Session resumed into a new Task keeps the server of the Task that owned it.
+
+## Will a launch here link?
+
+`opencode-delegate link-status [--json] [--link|--no-link]` answers before you launch: the verdict and its reason, the key's value and source (`default` or the conf file), any flag, whether `OPENCODE_SESSION_ID` is set, service reachability (`reachable`, `reachable_parent_not_found`, `unreachable`, or `not_checked` under `off` or an unsupported CLI) and the OpenCode version against the 2.4 minimum. JSON fields: `key`, `value`, `source`, `flag`, `parent_env`, `service`, `opencode_version`, `min_version`, `version_ok`, `would_link`, `reason` (a fallback reason, `off`, or `null`). `route doctor` carries the same object under `link`, and `scripts/install.sh --doctor` prints it as its `link` line.
 
 ## What a linked launch does
 
@@ -22,7 +37,7 @@ A Session resumed into a new Task keeps the server of the Task that owned it.
 
 `retry --new-session` creates a new linked child under the same parent. Linked Sessions are never archived (terminal decisions, `--new-session`, the `archive` sweep): each skip is a `session_archive_skipped` event.
 
-Task fields: `link` (`linked`|`standalone`), `parent_session_id`, `link_fallback_reason`, `server` (`service`|`standalone`). `show` prints a `LINK:` line; the `--json` flat view carries `link` and `parent_session_id`. Events: `session_linked`, `link_fallback`, `session_moved`.
+Task fields: `link` (`linked`|`standalone`), `parent_session_id`, `linked_sessions` (every linked child the Task created), `link_fallback_reason`, `server` (`service`|`standalone`). `show` prints a `LINK:` line; the `--json` flat view carries `link` and `parent_session_id`. Events: `session_linked`, `link_fallback`, `session_moved`.
 
 ## Live smoke check (after an OpenCode upgrade)
 
