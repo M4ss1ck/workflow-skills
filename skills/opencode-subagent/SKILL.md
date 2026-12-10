@@ -22,6 +22,7 @@ Load one only when its branch comes up:
 | [references/operations.md](references/operations.md) | You need a command, option or exit code not shown below, or the `--json` field meanings |
 | [references/recovery.md](references/recovery.md) | Picking up Tasks from another session, a crash, `recover`, or state paths and retention |
 | [references/agents-and-config.md](references/agents-and-config.md) | Worker or researcher permissions, `subagents.conf` keys, model resolution |
+| [references/linked-sessions.md](references/linked-sessions.md) | Linked Sessions: how linking is decided, the Task fields and events, and the live smoke check after an OpenCode upgrade |
 
 ## Responsibility
 
@@ -114,6 +115,8 @@ delegate → wait → interpret the worker outcome → verify independently
    A model the user named goes in exactly as `--model provider/model`, plus `--save-default` the first time (tell them it is saved).
 
    `wait` returns when the attempt ends, the provider is silent past `--stall-seconds` (default 300), or the stream reports a provider error, so a long `--poll-timeout` is safe; set your shell timeout above it. Exit `3`: still running, poll again or `status TASK`. Exit `5`: running but silent; decide to keep waiting, inspect, or cancel rather than re-waiting at once. Silence is not proof of a hang. `wait --any` exits `0` once any Task is terminal, `3` while all run; per-Task state is in the table. Never abandon a running Task silently.
+
+   **Linked Tasks.** Inside a chat hosted by OpenCode (OpenChamber, TUI, web), `start` creates the Task's Session as a child of your session (`OPENCODE_SUBAGENT_LINK=auto`, the default; `off` disables it). The `start` output and `--json` say `link: linked`. The child streams under your chat, and when the Attempt finishes OpenCode wakes you with the worker's report as a `<background-result kind="subagent">` message carrying its `STATUS` block. Launch with `start` and end your turn instead of blocking on `wait`; on the wake, find the Task with `opencode-delegate list` (its `session_id` matches) and continue with verify and decide. A linked Session is never archived: it stays visible under your chat. Anywhere else, or when your session is unknown to the background service, the Task runs standalone and records `link_fallback_reason`.
 
 4. **Interpret** `outcome.worker`, not prose:
 

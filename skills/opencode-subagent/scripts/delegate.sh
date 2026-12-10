@@ -118,6 +118,10 @@ poll_timeout=300
 poll_interval="${DELEGATE_POLL_INTERVAL:-5}"
 stall_threshold="${DELEGATE_STALL_THRESHOLD:-}"
 stall_key="OPENCODE_SUBAGENT_STALL_SECONDS"
+# Linked Sessions: auto (link to the calling OpenCode session when it exists on
+# the background service) or off (always standalone).
+link_key="OPENCODE_SUBAGENT_LINK"
+default_link="auto"
 default_stall_seconds=300
 # What --stall-seconds/the env asked for, kept before the conf fills it in, so
 # `config` can report a flag's value as such.
@@ -297,7 +301,7 @@ repo_conf() {
 # The keys a repo file may override. Retention is global only: the state store is.
 conf_overridable() {
   case "$1" in
-    "$policy_key"|"$model_key"|"$research_model_key"|"$readonly_key"|"$stall_key") return 0 ;;
+    "$policy_key"|"$model_key"|"$research_model_key"|"$readonly_key"|"$stall_key"|"$link_key") return 0 ;;
   esac
   return 1
 }
@@ -512,15 +516,30 @@ print_watch() {
 # OpenCode 2.x only. 1.x is not supported: its `opencode db` and `run --dir`
 # are gone in 2.x, and the 2.x event stream has no closing step_finish.
 #
-# The worker runs as `opencode run --standalone`: a private server inside the
-# runner's process group. Through the shared background service a turn keeps
-# running after its client is killed, so a timeout or cancel would stop only
-# the watcher and leave the worker editing the tree.
+# An unlinked Task runs as `opencode run --standalone`: a private server inside
+# the runner's process group, so the wrapper never starts or depends on the
+# background service, and a timeout or cancel that kills the process group
+# ends the turn with it.
 #
-# Session state is read back with `opencode session export`, also standalone,
-# so the wrapper never starts or depends on the background service. The export
-# is the provider's own record: every query is best-effort and the caller falls
-# back to the CLI event stream when an export fails or its shape drifts.
+# A linked Task (see "linked Sessions" below) never uses --standalone: its
+# Session is a child of the calling session, and OpenCode wakes the parent in
+# the server process that ran the child. Run through a private server, that
+# wake starts inside the worker's server and is aborted when it exits (the
+# parent's turn ends with finish: error, verified on 2.4.6). So run, export and
+# every API call for a linked Session go to the shared background service, the
+# server that hosts the parent. On 2.4.6, killing the `opencode run` client
+# also aborted the turn on the service, so the process-group kill still stops
+# a linked worker.
+#
+# oc_flags carries the choice: (--standalone) for unlinked Tasks, empty for
+# linked ones; use_task_server sets it from the Task record.
+#
+# Session state is read back with `opencode session export` on the same
+# server. The export is the provider's own record: every query is best-effort
+# and the caller falls back to the CLI event stream when an export fails or its
+# shape drifts.
+
+oc_flags=(--standalone)
 
 opencode_min_major=2
 opencode_cli_version=""
@@ -551,7 +570,147 @@ provider_session_by_title() {
 }
 
 provider_export() {
-  opencode session export --standalone "$1" 2>/dev/null
+  opencode session export ${oc_flags[@]+"${oc_flags[@]}"} "$1" 2>/dev/null
+}
+
+# ------------------------------------------------------- linked Sessions
+# Inside a chat hosted by OpenCode (OpenChamber, TUI, web) OPENCODE_SESSION_ID
+# names the calling session. Under OPENCODE_SUBAGENT_LINK=auto the Task's
+# Session is created as its child on the background service: it nests under
+# the chat, streams live, and each finished Attempt wakes the parent with the
+# worker's last reply as a background-result message. Otherwise, or when the
+# parent is unknown to the service, the Task runs standalone and records why.
+#
+# Invariant: a Session created with a parentID is never run, exported or
+# archived through --standalone (the parent's wake would die with the private
+# server). Linked Sessions are not archived when the Task settles: like
+# OpenChamber's own subagents they stay visible under the chat that ran them.
+
+link_mode="standalone"
+link_reason=""
+link_parent=""
+
+use_task_server() {
+  if [ "$(json_read "$1/task.json" '.server // "standalone"' 2>/dev/null)" = "service" ]; then
+    oc_flags=()
+  else
+    oc_flags=(--standalone)
+  fi
+}
+
+task_linked() {
+  [ "$(json_read "$1/task.json" '.link // "standalone"' 2>/dev/null)" = "linked" ]
+}
+
+valid_session_id() {
+  case "$1" in ''|*[!A-Za-z0-9_-]*) return 1 ;; esac
+}
+
+# The Session object for ID on the background service, or failure.
+provider_service_session() {
+  local out
+  valid_session_id "$1" || return 1
+  out="$(opencode api session.get --param "sessionID=$1" 2>/dev/null)" || return 1
+  printf '%s' "$out" | jq -ce '.data // . | select(type == "object" and .id != null)' 2>/dev/null
+}
+
+# provider_create_linked PARENT TITLE TASK_ID -> the new child's id.
+# permissions is always the empty list: a child otherwise inherits the parent
+# session's rules, and an "always allow" granted to the chat would loosen the
+# worker's or the researcher's own rules.
+provider_create_linked() {
+  local payload out model_ref=null
+  if [ "${model#*/}" != "$model" ]; then
+    model_ref="$(jq -cn --arg p "${model%%/*}" --arg m "${model#*/}" '{providerID: $p, id: $m}')"
+  fi
+  payload="$(jq -cn --arg parent "$1" --arg title "$2" --arg agent "$agent_name" \
+    --argjson model "$model_ref" --arg task "$3" \
+    '{parentID: $parent, title: $title, agent: $agent, model: $model, permissions: [],
+      metadata: {workflow_skills: {skill: "opencode-subagent", task_id: $task}}}')"
+  out="$(opencode api session.create --data "$payload" 2>/dev/null)" || return 1
+  printf '%s' "$out" | jq -re '(.data // .) | .id // empty' 2>/dev/null
+}
+
+# A child is created at its parent's location (location is ignored with a
+# parentID), so move it into the Task's tree and read it back. Returns
+# non-zero unless the Session now reports exactly that directory.
+link_session_to_tree() {
+  local dir="$1" sid="$2" tree="$3" got ok=false
+  opencode api session.move --param "sessionID=$sid" \
+    --data "$(jq -cn --arg d "$tree" '{directory: $d}')" >/dev/null 2>&1 || true
+  got="$(provider_service_session "$sid" | jq -r '.location.directory // .directory // ""' 2>/dev/null || true)"
+  if [ -n "$got" ] && { [ "$got" = "$tree" ] \
+    || [ "$(cd "$got" 2>/dev/null && pwd -P)" = "$(cd "$tree" 2>/dev/null && pwd -P)" ]; }; then
+    ok=true
+  fi
+  event_append "$dir" session_moved \
+    "$(jq -c -n --arg s "$sid" --arg d "$tree" --arg g "$got" --argjson ok "$ok" \
+      '{session_id: $s, directory: $d, observed: (if $g == "" then null else $g end), ok: $ok}')"
+  [ "$ok" = true ]
+}
+
+# Decide link_mode/link_reason/link_parent for a new Session under the
+# effective OPENCODE_SUBAGENT_LINK. Under off nothing is attempted or recorded.
+resolve_link() {
+  local setting source
+  link_mode="standalone"; link_reason=""; link_parent=""
+  setting="$(conf_get "$link_key")"
+  setting="${setting:-$default_link}"
+  case "$setting" in
+    auto) ;;
+    off) return 0 ;;
+    *)
+      source="$(conf_get_from "$link_key")"
+      die "invalid $link_key in ${source:-$conf_file}: $setting (want auto|off)"
+      ;;
+  esac
+  if [ -z "${OPENCODE_SESSION_ID:-}" ]; then link_reason="no_parent_env"; return 0; fi
+  if ! provider_service_session "$OPENCODE_SESSION_ID" >/dev/null; then
+    link_reason="parent_not_found"; return 0
+  fi
+  link_mode="linked"
+  link_parent="$OPENCODE_SESSION_ID"
+}
+
+# Record the link decision on a fresh Task (caller holds the lock).
+record_link() {
+  local dir="$1" server=standalone
+  [ "$link_mode" != linked ] || server=service
+  task_update "$dir" '.link = $l | .server = $s
+      | .parent_session_id = (if $p == "" then null else $p end)
+      | .link_fallback_reason = (if $r == "" then null else $r end)' \
+    --arg l "$link_mode" --arg s "$server" --arg p "$link_parent" --arg r "$link_reason"
+  if [ -n "$link_reason" ]; then
+    event_append "$dir" link_fallback "$(jq -c -n --arg r "$link_reason" '{reason: $r}')"
+  fi
+}
+
+# Create a linked child for the Task in DIR under PARENT, titled TITLE, and
+# record it. Prints the id; fails when the service refuses the create.
+create_linked_session() {
+  local dir="$1" parent="$2" title="$3" sid
+  sid="$(provider_create_linked "$parent" "$title" "$(basename "$dir")")" && valid_session_id "$sid" || return 1
+  task_update "$dir" '.session_id = $s' --arg s "$sid"
+  event_append "$dir" session_linked \
+    "$(jq -c -n --arg s "$sid" --arg p "$parent" '{session_id: $s, parent_session_id: $p, server: "service"}')"
+  printf '%s\n' "$sid"
+}
+
+# The Session never reached the Task's tree: no worker may run in it. Fail the
+# Attempt as infrastructure and archive the stray child on the service.
+fail_linked_move() {
+  local dir="$1" adir="$2" sid="$3" tree="$4"
+  attempt_write_result "$adir" "$sid" "" \
+    "ERROR: linked session $sid could not be moved into $tree; no worker was launched" \
+    1 failed session_move_failed repair_infrastructure
+  attempt_finalize "$dir" "$(basename "$adir")" >/dev/null
+  if provider_set_archived "$sid" true; then
+    event_append "$dir" session_archived \
+      "$(jq -c -n --arg s "$sid" '{session_id: $s, root_session_id: $s, reason: "move_failed"}')"
+  else
+    event_append "$dir" session_archive_failed \
+      "$(jq -c -n --arg s "$sid" '{session_id: $s, root_session_id: $s, archived: true, reason: "move_failed"}')"
+  fi
 }
 
 # ------------------------------------------------------- session archiving
@@ -573,12 +732,12 @@ provider_set_archived() {
   case "$id" in
     ''|*[!A-Za-z0-9_-]*) return 1 ;;
   esac
-  opencode api --standalone patch "/api/session/$id" --data "{\"archived\":$value}" >/dev/null 2>/dev/null
+  opencode api ${oc_flags[@]+"${oc_flags[@]}"} patch "/api/session/$id" --data "{\"archived\":$value}" >/dev/null 2>/dev/null
 }
 
 provider_child_sessions() {
   local out
-  out="$(opencode api --standalone session.list --param "parentID=$1" 2>/dev/null)" || return 1
+  out="$(opencode api ${oc_flags[@]+"${oc_flags[@]}"} session.list --param "parentID=$1" 2>/dev/null)" || return 1
   printf '%s' "$out" | jq -r '.data[]? | .id? // empty' 2>/dev/null || true
 }
 
@@ -623,6 +782,13 @@ set_session_archived() {
   session_listing_failures=""
   if [ "$value" = true ]; then event_type=session_archived; verb=archive
   else event_type=session_unarchived; verb=unarchive; fi
+  # A linked Session stays visible under the chat that launched it.
+  if task_linked "$dir"; then
+    event_append "$dir" session_archive_skipped \
+      "$(jq -c -n --arg session_id "$root" --argjson archived "$value" \
+        '{session_id: $session_id, archived: $archived, reason: "linked"}')"
+    return 0
+  fi
   if [ "$tree" = 1 ]; then session_tree_ids "$root"; else session_tree_result=("$root"); fi
   for id in "${session_tree_result[@]+"${session_tree_result[@]}"}"; do
     if provider_set_archived "$id" "$value"; then
@@ -831,7 +997,7 @@ record_changed_files() {
 # A new session is titled after its Task and Attempt, which also makes it
 # findable before the stream's first event (see provider_session_by_title).
 build_cmd() {
-  cmd=(opencode run --standalone --format json --agent "$agent_name" --model "$model")
+  cmd=(opencode run ${oc_flags[@]+"${oc_flags[@]}"} --format json --agent "$agent_name" --model "$model")
   if [ -n "$resume" ]; then
     cmd+=(--session "$resume")
   else
@@ -861,6 +1027,7 @@ do_run() {
   session_title="$agent_name $(basename "$tdir")/$attempt"
   printf '%s\n' "${BASHPID:-$$}" >"$dir/pid"
   persist_process_identity "$dir/process.json" "${BASHPID:-$$}"
+  use_task_server "$tdir"
 
   stop_provider() {
     local i
@@ -1367,7 +1534,7 @@ do_config() {
   local repo line key warnings=() warnings_json='[]' out_json w
   local policy policy_src
   local model_value model_src research_value research_src
-  local readonly_value readonly_src stall_value stall_src
+  local readonly_value readonly_src stall_value stall_src link_value link_src
   local retention_value retention_src raw_value raw_src
 
   repo="$(repo_conf)"
@@ -1396,6 +1563,7 @@ do_config() {
   if [ -n "$stall_cli" ]; then stall_value="$stall_cli"; stall_src="flag"; else
     IFS=$'\x1f' read -r stall_value stall_src <<<"$(config_entry "$stall_key" "$default_stall_seconds")"
   fi
+  IFS=$'\x1f' read -r link_value link_src <<<"$(config_entry "$link_key" "$default_link")"
   IFS=$'\x1f' read -r retention_value retention_src <<<"$(config_entry "$retention_key" "$default_retention_days")"
   IFS=$'\x1f' read -r raw_value raw_src <<<"$(config_entry "$raw_retention_key" "$default_raw_retention_days")"
 
@@ -1404,7 +1572,7 @@ do_config() {
       case "$line" in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
       key="${line%%=*}"
       case "$key" in
-        "$policy_key"|"$model_key"|"$research_model_key"|"$readonly_key"|"$stall_key") ;;
+        "$policy_key"|"$model_key"|"$research_model_key"|"$readonly_key"|"$stall_key"|"$link_key") ;;
         "$retention_key"|"$raw_retention_key")
           warnings+=("WARNING: $repo: $key is global only; ignored") ;;
         *) warnings+=("WARNING: $repo: unknown key $key; ignored") ;;
@@ -1419,6 +1587,7 @@ do_config() {
     --arg rk "$research_model_key" --arg rv "$research_value" --arg rs "$research_src" \
     --arg ok "$readonly_key" --arg ov "$readonly_value" --arg os "${readonly_src:-default}" \
     --arg sk "$stall_key" --arg sv "$stall_value" --arg ss "${stall_src:-default}" \
+    --arg lk "$link_key" --arg lv "$link_value" --arg ls "${link_src:-default}" \
     --arg tk "$retention_key" --arg tv "$retention_value" --arg ts "${retention_src:-default}" \
     --arg wk "$raw_retention_key" --arg wv "$raw_value" --arg ws "${raw_src:-default}" \
     --argjson warnings "$warnings_json" \
@@ -1429,6 +1598,7 @@ do_config() {
               source: (if $rs == "" then "unset" else $rs end)},
       ($ok): {value: $ov, source: $os},
       ($sk): {value: $sv, source: $ss},
+      ($lk): {value: $lv, source: $ls},
       ($tk): {value: $tv, source: $ts},
       ($wk): {value: $wv, source: $ws},
       warnings: $warnings}')"
@@ -1540,19 +1710,59 @@ do_launch() {
   warn_shared_tree "$task_id"
   note_awaiting_tasks
 
+  # A Session resumed into a new Task keeps the server it was created on: a
+  # linked one stays linked. A new Session follows OPENCODE_SUBAGENT_LINK.
+  local resumed="$resume" prior
+  if [ -n "$resume" ]; then
+    link_mode="standalone"; link_reason=""; link_parent=""
+    prior="$(session_owner_task "$resume")"
+    if [ -n "$prior" ] && task_linked "$state_root/$prior"; then
+      link_mode="linked"
+      link_parent="$(json_read "$state_root/$prior/task.json" '.parent_session_id // ""')"
+    fi
+  else
+    resolve_link
+  fi
+
   lock_acquire "$task_dir"
   task_create "$task_dir" "$task_id" "${cwd:-$PWD}" "$model" "$hard_timeout" "$(task_title "$spec")"
 
-  local adir
+  local adir sid="" tree="${cwd:-$PWD}"
+  if [ "$link_mode" = linked ] && [ -z "$resume" ]; then
+    oc_flags=()
+    if ! sid="$(create_linked_session "$task_dir" "$link_parent" "$agent_name $task_id/attempt_001")"; then
+      link_mode="standalone"; link_reason="create_failed"; link_parent=""; sid=""
+      oc_flags=(--standalone)
+    fi
+  fi
+  record_link "$task_dir"
+  [ "$link_mode" != linked ] || oc_flags=()
+  [ -z "$sid" ] || resume="$sid"
   adir="$(attempt_create "$task_dir" 1 initial "" "$resume" "$reason" "$spec")"
   attempt_register "$task_dir" attempt_001
+  if [ -n "$sid" ] && ! link_session_to_tree "$task_dir" "$sid" "$tree"; then
+    fail_linked_move "$task_dir" "$adir" "$sid" "$tree"
+    lock_release
+    return 0
+  fi
   spawn_attempt "$adir"
   lock_release
   # A Session resumed into a brand-new Task is in use again: unarchive it so it
   # stays visible while the new Task runs. Its settle re-archives it.
-  if [ -n "$resume" ]; then
-    set_session_archived "$task_dir" "$resume" false 0 || true
+  if [ -n "$resumed" ]; then
+    set_session_archived "$task_dir" "$resumed" false 0 || true
   fi
+}
+
+# The newest Task that owns SESSION, or nothing.
+session_owner_task() {
+  local d found=""
+  for d in "$state_root"/task_*/; do
+    [ -f "${d}task.json" ] || continue
+    [ "$(json_read "${d}task.json" '.session_id // ""')" = "$1" ] || continue
+    found="$(basename "${d%/}")"
+  done
+  printf '%s' "$found"
 }
 
 do_retry() {
@@ -1598,6 +1808,19 @@ do_retry() {
   resume="$session"
   superseded=""
   if [ -n "$prev_session" ] && [ "$session" != "$prev_session" ]; then superseded="$prev_session"; fi
+
+  # A new Session for a linked Task is a new linked child of the same parent.
+  use_task_server "$task_dir"
+  local link_parent_id
+  if [ -z "$session" ] && task_linked "$task_dir"; then
+    link_parent_id="$(json_read "$task_dir/task.json" '.parent_session_id // ""')"
+    session="$(create_linked_session "$task_dir" "$link_parent_id" "$agent_name $task_id/$(attempt_id_for "$index")")" \
+      || { lock_release; die "could not create a linked session under $link_parent_id for task $task_id" 1; }
+    link_session_to_tree "$task_dir" "$session" "${cwd:-$PWD}" \
+      || { provider_set_archived "$session" true || true; lock_release
+           die "linked session $session could not be moved into ${cwd:-$PWD}; no worker was launched" 1; }
+    resume="$session"
+  fi
 
   if [ "$skip_decision" -eq 0 ]; then
     record_decision "$task_dir" retry "$reason" "$prev"
@@ -1885,7 +2108,7 @@ do_decide() {
 # A Session currently owned by an open Task is never swept, even when a
 # finished Task's history still names it after adoption.
 do_archive() {
-  local d dir tid state current keep id kept=0 would=0 live_ids=" " seen_ids=" " ids="" roots=""
+  local d dir tid state current keep id kept=0 linked_kept=0 would=0 live_ids=" " seen_ids=" " ids="" roots=""
   session_archive_ok=0
   session_archive_fail=0
   for d in "$state_root"/task_*/; do
@@ -1910,6 +2133,15 @@ do_archive() {
         if [ "$keep" = "true" ]; then kept=$((kept + 1)); continue; fi
         ;;
     esac
+    # Linked Sessions stay visible under their parent chat.
+    if task_linked "$dir"; then
+      linked_kept=$((linked_kept + 1))
+      if [ "$dry_run" -eq 0 ]; then
+        event_append "$dir" session_archive_skipped \
+          "$(jq -c -n --arg s "$current" '{session_id: (if $s == "" then null else $s end), reason: "linked", sweep: true}')"
+      fi
+      continue
+    fi
     ids="$(task_session_ids "$dir")"
     while IFS= read -r id; do
       [ -n "$id" ] || continue
@@ -1936,10 +2168,11 @@ do_archive() {
       --argjson failed "$session_archive_fail" \
       --argjson would "$would" \
       --argjson kept "$kept" \
+      --argjson linked "$linked_kept" \
       '{dry_run: $dry,
         roots: [split("\n") | .[] | select(length > 0) | split(" ") | {task_id: .[0], session_id: .[1]}],
         archived_sessions: $archived, failed_sessions: $failed,
-        would_archive: $would, kept_tasks: $kept}'
+        would_archive: $would, kept_tasks: $kept, linked_tasks: $linked}'
     return 0
   fi
   if [ "$dry_run" -eq 1 ]; then
@@ -1987,6 +2220,7 @@ do_show() {
     "CWD: \(.cwd)",
     "MODEL: \(.model)   AGENT: \(.agent)",
     "SESSION: \(.session_id // "unknown")",
+    "LINK: \(.link // "standalone")\(if .parent_session_id then " parent=\(.parent_session_id)" else "" end)\(if .link_fallback_reason then " fallback=\(.link_fallback_reason)" else "" end)",
     "OUTCOME: transport=\(.outcome.transport) worker=\(.outcome.worker) verification=\(.outcome.verification) supervisor=\(.outcome.supervisor)",
     (if .failure_class then "FAILURE: \(.failure_class)" else empty end),
     "NEXT: \(.recommended_action)",

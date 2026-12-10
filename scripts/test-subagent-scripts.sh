@@ -3,7 +3,11 @@
 set -euo pipefail
 
 # Per-call test overrides, never inherited from the host running the suite.
-unset TEST_XDG_CONFIG_HOME TEST_OPENCODE_CONFIG_DIR
+unset TEST_XDG_CONFIG_HOME TEST_OPENCODE_CONFIG_DIR TEST_OPENCODE_SESSION_ID
+# Ambient OpenCode host variables (OPENCODE_SESSION_ID inside OpenChamber, the
+# TUI or the web app) and OPENCODE_SUBAGENT_* overrides would silently switch
+# the mode under test. Linked tests set them explicitly through run_delegate.
+while IFS= read -r v; do unset "$v"; done < <(compgen -e | grep -E '^OPENCODE' || true)
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 stub_dir="$(mktemp -d)"
@@ -37,6 +41,10 @@ run_delegate() {
   STUB_FINISH_DRIFT="${STUB_FINISH_DRIFT:-0}" \
   STUB_LATE_FINAL="${STUB_LATE_FINAL:-0}" \
   STUB_STATUS="${STUB_STATUS:-DONE}" \
+  STUB_PARENTS="${STUB_PARENTS:-}" \
+  STUB_CREATE_FAIL="${STUB_CREATE_FAIL:-0}" \
+  STUB_MOVE_FAIL="${STUB_MOVE_FAIL:-0}" \
+  OPENCODE_SESSION_ID="${TEST_OPENCODE_SESSION_ID:-}" \
   XDG_STATE_HOME="$stub_dir/state" \
   XDG_CONFIG_HOME="${TEST_XDG_CONFIG_HOME:-$stub_dir/config}" \
   OPENCODE_CONFIG_DIR="${TEST_OPENCODE_CONFIG_DIR:-}" \
@@ -74,6 +82,27 @@ if [ "${1:-}" = "--version" ]; then
 fi
 store_of() { printf '%s/sessions/%s.jsonl' "$STUB_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9_' '_')"; }
 
+# Linked-session invariant: a session the stub created with a parentID must
+# never be touched through --standalone (the parent's wake would die with the
+# private server). Every such call is recorded and refused, in every test.
+standalone=0
+for a in "$@"; do [ "$a" != "--standalone" ] || standalone=1; done
+linked_ids="${STUB_DIR}/sessions/linked.txt"
+if [ "$standalone" = 1 ] && [ -s "$linked_ids" ]; then
+  while IFS= read -r lid; do
+    for a in "$@"; do
+      case "$a" in
+        "$lid"|*"/$lid"|*"=$lid")
+          printf '%s\n' "$*" >>"${STUB_DIR}/invariant-violations"
+          echo "stub: --standalone used on linked session $lid" >&2
+          exit 97 ;;
+      esac
+    done
+  done <"$linked_ids"
+fi
+mkdir -p "${STUB_DIR}/sessions"
+printf '%s %s %s\n' "${1:-}" "$standalone" "$*" >>"${STUB_DIR}/opencode-standalone.log"
+
 if [ "${1:-}" = "session" ] && [ "${2:-}" = "export" ]; then
   shift 2
   [ "${1:-}" != "--standalone" ] || shift
@@ -100,6 +129,41 @@ if [ "${1:-}" = "api" ]; then
   shift
   [ "${1:-}" != "--standalone" ] || shift
   printf '%s\n' "$*" >>"${STUB_DIR}/opencode-api.args"
+  param() { local p="" a; for a in "$@"; do [ "$p" != "--param" ] || case "$a" in "$PNAME"=*) printf '%s' "${a#*=}" ;; esac; p="$a"; done; }
+  data() { local p="" a; for a in "$@"; do [ "$p" != "--data" ] || printf '%s' "$a"; p="$a"; done; }
+  index="${STUB_DIR}/sessions/index.jsonl"
+  [ -f "$index" ] || : >"$index"
+  case "${1:-}" in
+    session.get)
+      sid="$(PNAME=sessionID param "$@")"
+      if case " ${STUB_PARENTS:-} " in *" $sid "*) true ;; *) false ;; esac; then
+        jq -n --arg id "$sid" '{data: {id: $id, location: {directory: "/parent/tree"}}}'
+        exit 0
+      fi
+      if jq -e --arg id "$sid" 'select(.id == $id)' "$index" >/dev/null 2>&1; then
+        jq -s --arg id "$sid" '{data: (map(select(.id == $id)) | last)}' "$index"
+        exit 0
+      fi
+      echo '{"name":"SessionNotFoundError"}' >&2
+      exit 1 ;;
+    session.create)
+      payload="$(data "$@")"
+      printf '%s\n' "$payload" >>"${STUB_DIR}/opencode-create.jsonl"
+      [ "${STUB_CREATE_FAIL:-0}" != "1" ] || { echo 'stub create failure' >&2; exit 1; }
+      sid="${STUB_SESSION:-ses_oc1}"
+      printf '%s' "$payload" | jq -c --arg id "$sid" \
+        '{id: $id, title: .title, parentID: .parentID, archived: false, location: {directory: "/parent/tree"}}' >>"$index"
+      [ -z "$(printf '%s' "$payload" | jq -r '.parentID // empty')" ] || printf '%s\n' "$sid" >>"$linked_ids"
+      jq -s --arg id "$sid" '{data: (map(select(.id == $id)) | last)}' "$index"
+      exit 0 ;;
+    session.move)
+      sid="$(PNAME=sessionID param "$@")"
+      [ "${STUB_MOVE_FAIL:-0}" != "1" ] || exit 0
+      d="$(data "$@" | jq -r .directory)"
+      jq -c --arg id "$sid" --arg d "$d" 'if .id == $id then .location = {directory: $d} else . end' "$index" >"$index.tmp"
+      mv "$index.tmp" "$index"
+      exit 0 ;;
+  esac
   if [ "${STUB_API_FAIL:-0}" = "1" ]; then
     echo 'stub api failure' >&2
     exit 1
@@ -2232,5 +2296,129 @@ api_arg 'patch /api/session/ses_archfail --data {"archived":true}' \
   || fail "opencode: archive sweep did not retry a failed archive: $(cat "$stub_dir/opencode-api.args")"
 
 rm -f "$conf_file"
+
+# --- linked Sessions ----------------------------------------------------------
+# Inside an OpenCode-hosted chat the Task's Session is a child of the caller
+# on the background service; elsewhere it runs standalone and says why.
+last_event() { jq -c --arg t "$2" 'select(.type == $t)' "$1/events.jsonl" | tail -1; }
+
+# Config: default auto, global off, repo off over global auto, repo unset.
+cfg="$(run_delegate "$oc" config --json)"
+jq -e '.OPENCODE_SUBAGENT_LINK == {value: "auto", source: "default"}' <<<"$cfg" >/dev/null \
+  || fail "opencode: link default not auto: $cfg"
+printf 'OPENCODE_SUBAGENT_LINK=off\n' >"$conf_file"
+cfg="$(run_delegate "$oc" config --json)"
+jq -e --arg f "$conf_file" '.OPENCODE_SUBAGENT_LINK == {value: "off", source: $f}' <<<"$cfg" >/dev/null \
+  || fail "opencode: global link=off not shown with its source: $cfg"
+link_repo="$stub_dir/link-repo"
+mkdir -p "$link_repo/.workflow-skills"
+git -C "$link_repo" init -q
+printf 'OPENCODE_SUBAGENT_LINK=auto\n' >"$conf_file"
+printf 'OPENCODE_SUBAGENT_LINK=off\n' >"$link_repo/.workflow-skills/subagents.conf"
+cfg="$(run_delegate "$oc" config --json --cwd "$link_repo")"
+jq -e '.OPENCODE_SUBAGENT_LINK.value == "off" and (.OPENCODE_SUBAGENT_LINK.source | endswith(".workflow-skills/subagents.conf"))' <<<"$cfg" >/dev/null \
+  || fail "opencode: repo link=off did not override global auto: $cfg"
+jq -e '.warnings == []' <<<"$cfg" >/dev/null || fail "opencode: repo link key warned: $cfg"
+# Repo off really disables linking, even with a known parent.
+: >"$stub_dir/opencode-api.args"
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_repooff \
+  run_delegate "$oc" start --json --model t/m --cwd "$link_repo" "repo off task")"
+td="$(taskdir_of "$(jq -r .task_id <<<"$out")")"
+run_delegate "$oc" wait "$(jq -r .task_id <<<"$out")" --poll-timeout 30 >/dev/null
+api_arg 'session.create' && fail "opencode: link=off still created a linked session"
+jq -e '.link == "standalone" and .link_fallback_reason == null and .server == "standalone"' "$td/task.json" >/dev/null \
+  || fail "opencode: link=off Task record wrong: $(cat "$td/task.json")"
+[ -z "$(last_event "$td" link_fallback)" ] || fail "opencode: link=off recorded a fallback"
+run_delegate "$oc" config --repo unset OPENCODE_SUBAGENT_LINK --cwd "$link_repo" >/dev/null
+cfg="$(run_delegate "$oc" config --json --cwd "$link_repo")"
+jq -e '.OPENCODE_SUBAGENT_LINK.value == "auto"' <<<"$cfg" >/dev/null \
+  || fail "opencode: config --repo unset did not remove the link key: $cfg"
+rm -f "$conf_file"
+
+# Fallbacks: no parent env, and a parent the service does not know.
+out="$(STUB_SESSION=ses_noenv run_delegate "$oc" start --json --model t/m "no parent env")"
+td="$(taskdir_of "$(jq -r .task_id <<<"$out")")"
+run_delegate "$oc" wait "$(jq -r .task_id <<<"$out")" --poll-timeout 30 >/dev/null
+jq -e '.link == "standalone" and .link_fallback_reason == "no_parent_env" and .parent_session_id == null' "$td/task.json" >/dev/null \
+  || fail "opencode: no_parent_env fallback not recorded: $(cat "$td/task.json")"
+last_event "$td" link_fallback | grep -q '"reason":"no_parent_env"' || fail "opencode: no link_fallback event"
+grep -q -- 'run --standalone --format json' "$stub_dir/opencode.args" || fail "opencode: standalone argv changed"
+out="$(TEST_OPENCODE_SESSION_ID=ses_ghost STUB_SESSION=ses_ghostchild run_delegate "$oc" start --json --model t/m "ghost parent")"
+td="$(taskdir_of "$(jq -r .task_id <<<"$out")")"
+run_delegate "$oc" wait "$(jq -r .task_id <<<"$out")" --poll-timeout 30 >/dev/null
+jq -e '.link_fallback_reason == "parent_not_found" and .server == "standalone"' "$td/task.json" >/dev/null \
+  || fail "opencode: parent_not_found fallback not recorded: $(cat "$td/task.json")"
+run_delegate "$oc" decide "$(jq -r .task_id <<<"$out")" accept --reason "fallback fixture" >/dev/null
+api_arg 'patch /api/session/ses_ghostchild ' || fail "opencode: standalone Task stopped archiving"
+
+# Linked launch: one create with the full payload, move into the tree, run on
+# the service with --session and no --standalone.
+: >"$stub_dir/opencode-create.jsonl"
+: >"$stub_dir/opencode.args"
+: >"$stub_dir/opencode-api.args"
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_child \
+  run_delegate "$oc" run --json --model prov/mod-1 "linked task")"
+link_task="$(jq -r .task_id <<<"$out")"
+td="$(taskdir_of "$link_task")"
+jq -e '.link == "linked" and .parent_session_id == "ses_parent" and .session_id == "ses_child"' <<<"$out" >/dev/null \
+  || fail "opencode: --json flat view lacks link fields: $out"
+[ "$(wc -l <"$stub_dir/opencode-create.jsonl")" -eq 1 ] || fail "opencode: expected one session.create"
+jq -e --arg t "$link_task" '.parentID == "ses_parent" and .permissions == [] and .agent == "workflow-worker"
+    and .model == {providerID: "prov", id: "mod-1"} and .title == "workflow-worker \($t)/attempt_001"
+    and .metadata.workflow_skills.task_id == $t' "$stub_dir/opencode-create.jsonl" >/dev/null \
+  || fail "opencode: linked create payload wrong: $(cat "$stub_dir/opencode-create.jsonl")"
+jq -e '.link == "linked" and .server == "service" and .parent_session_id == "ses_parent" and .link_fallback_reason == null' "$td/task.json" >/dev/null \
+  || fail "opencode: linked Task record wrong: $(cat "$td/task.json")"
+last_event "$td" session_linked | grep -q '"session_id":"ses_child"' || fail "opencode: no session_linked event"
+last_event "$td" session_moved | grep -q '"ok":true' || fail "opencode: no session_moved event"
+grep -n 'session.move' "$stub_dir/opencode-api.args" | grep -q 'sessionID=ses_child' || fail "opencode: linked session not moved"
+grep -q -- '--session ses_child' "$stub_dir/opencode.args" || fail "opencode: linked run lacks --session: $(cat "$stub_dir/opencode.args")"
+grep -q -- '--standalone' "$stub_dir/opencode.args" && fail "opencode: linked run used --standalone"
+jq -e '.outcome.worker == "done"' "$td/task.json" >/dev/null || fail "opencode: linked Task did not finish: $(cat "$td/task.json")"
+run_delegate "$oc" show "$link_task" | grep -q '^LINK: linked parent=ses_parent' || fail "opencode: show lacks LINK line"
+
+# A linked Session is never archived: not at decide, not on --new-session, not by the sweep.
+STUB_SESSION=ses_child2 TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent \
+  run_delegate "$oc" retry "$link_task" --new-session --reason "fresh child" "again" >/dev/null
+run_delegate "$oc" wait "$link_task" --poll-timeout 30 >/dev/null
+[ "$(wc -l <"$stub_dir/opencode-create.jsonl")" -eq 2 ] || fail "opencode: --new-session did not create a new linked child"
+tail -1 "$stub_dir/opencode-create.jsonl" | jq -e '.parentID == "ses_parent" and .permissions == []' >/dev/null \
+  || fail "opencode: --new-session child payload wrong"
+jq -e '.session_id == "ses_child2"' "$td/task.json" >/dev/null || fail "opencode: --new-session id not recorded"
+run_delegate "$oc" decide "$link_task" accept --reason "linked fixture" >/dev/null
+run_delegate "$oc" archive >/dev/null
+api_arg 'patch /api/session/ses_child' && fail "opencode: a linked session was archived: $(cat "$stub_dir/opencode-api.args")"
+[ "$(jq -c 'select(.type == "session_archive_skipped")' "$td/events.jsonl" | wc -l)" -ge 3 ] \
+  || fail "opencode: linked archive skips not recorded: $(cat "$td/events.jsonl")"
+
+# Researcher role: same payload contract, its own agent, permissions still [].
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_rchild \
+  run_delegate "$oc" run --json --model t/m --role researcher "linked research")"
+tail -1 "$stub_dir/opencode-create.jsonl" | jq -e '.agent == "workflow-researcher" and .permissions == []' >/dev/null \
+  || fail "opencode: researcher create payload wrong: $(tail -1 "$stub_dir/opencode-create.jsonl")"
+run_delegate "$oc" decide "$(jq -r .task_id <<<"$out")" accept --reason "research fixture" >/dev/null
+
+# Move mismatch: infrastructure failure, no worker, the child archived on the service.
+: >"$stub_dir/opencode.args"
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_stray STUB_MOVE_FAIL=1 \
+  run_delegate "$oc" start --json --model t/m "stray child")"
+td="$(taskdir_of "$(jq -r .task_id <<<"$out")")"
+jq -e '.failure_class == "session_move_failed" and .recommended_action == "repair_infrastructure"' "$td/task.json" >/dev/null \
+  || fail "opencode: move mismatch not an infrastructure failure: $(cat "$td/task.json")"
+[ ! -s "$stub_dir/opencode.args" ] || fail "opencode: a worker launched after a failed move: $(cat "$stub_dir/opencode.args")"
+grep -q '^api 0 api patch /api/session/ses_stray' "$stub_dir/opencode-standalone.log" \
+  || fail "opencode: stray child not archived through the service"
+last_event "$td" session_moved | grep -q '"ok":false' || fail "opencode: failed move not recorded"
+
+# Create failure falls back to standalone.
+out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_cf STUB_CREATE_FAIL=1 \
+  run_delegate "$oc" run --json --model t/m "create fails")"
+jq -e '.link == "standalone"' <<<"$out" >/dev/null || fail "opencode: create failure did not fall back"
+jq -e '.link_fallback_reason == "create_failed"' "$(taskdir_of "$(jq -r .task_id <<<"$out")")/task.json" >/dev/null \
+  || fail "opencode: create_failed not recorded"
+
+# The invariant held across the whole suite.
+[ ! -f "$stub_dir/invariant-violations" ] \
+  || fail "opencode: --standalone touched a linked session: $(cat "$stub_dir/invariant-violations")"
 
 echo "Subagent script tests passed."
