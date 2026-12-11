@@ -9,8 +9,10 @@ At launch, under the effective `OPENCODE_SUBAGENT_LINK` (global `subagents.conf`
 | `off` | any | standalone, no link attempted, no event | `null` |
 | `auto` | OpenCode older than 2.4 (or its version is unreadable) | standalone | `unsupported_opencode` |
 | `auto` | `OPENCODE_SESSION_ID` unset | standalone | `no_parent_env` |
-| `auto` | the service answers `session.get` with an HTTP error (404, 400) | standalone | `parent_not_found` |
-| `auto` | `session.get` gets no HTTP reply (service down, refused, wrong state dir) | standalone | `service_unreachable` |
+| `auto` | no host server found (below) | standalone | `host_not_found` |
+| `auto` | the host server answers `session.get` with an HTTP error (404, 400) | standalone | `parent_not_found` |
+| `auto` | `session.get` gets no HTTP reply (server down, refused) | standalone | `service_unreachable` |
+| `auto` | the host server is older than 2.4 | standalone | `unsupported_opencode` |
 | `auto` | `session.create` fails | standalone, with a stderr warning | `create_failed` |
 | `auto` | parent found, child created | linked | `null` |
 
@@ -29,11 +31,17 @@ A Session resumed into a new Task keeps the server of the Task that owned it.
 
 `opencode-delegate link-status [--json] [--link|--no-link]` answers before you launch: the verdict and its reason, the key's value and source (`default` or the conf file), any flag, whether `OPENCODE_SESSION_ID` is set, service reachability (`reachable`, `reachable_parent_not_found`, `unreachable`, or `not_checked` under `off` or an unsupported CLI) and the OpenCode version against the 2.4 minimum. JSON fields: `key`, `value`, `source`, `flag`, `parent_env`, `service`, `opencode_version`, `min_version`, `version_ok`, `would_link`, `reason` (a fallback reason, `off`, or `null`). `route doctor` carries the same object under `link`, and `scripts/install.sh --doctor` prints it as its `link` line.
 
+## The host server
+
+Every OpenCode server on a machine shares one session database, so any of them answers `session.get` for the parent. Only the server that **hosts** the chat wakes it when the child finishes and shows the child live in its sidebar. OpenChamber runs its own server beside the background service (`opencode serve --service`, which `opencode api` and `opencode run` reach by default), so a child created and run on the background service is parented correctly in the database yet never appears or wakes the chat.
+
+`delegate.sh` therefore finds the host: OpenCode runs the bash tool inside the server process, so the host is the nearest ancestor of the delegating shell that listens on a TCP port (`ss -ltnp`, else `lsof`) and answers `session.get` for `OPENCODE_SESSION_ID`. `OPENCODE_SUBAGENT_SERVER=<url>` names it instead. The URL is recorded as `server_url` on the Task, and every call for a linked Session (create, move, run, export, archive, interrupt, liveness probes) passes `--server <url>`; the CLI authenticates with the `OPENCODE_PASSWORD` the host injects. The host's version, read from the CLI's version-mismatch warning, must be 2.4 or newer. `link-status` shows the host and its version. Tasks linked before `server_url` existed keep using the background service.
+
 ## What a linked launch does
 
-1. `opencode api session.create` (no `--standalone`) with `parentID`, the Task/Attempt title, the role's agent, the model, `permissions: []` (always: a child otherwise inherits the parent session's rules) and `metadata.workflow_skills.task_id`. The id is written to the Task before launch.
+1. `opencode api --server <host> session.create` (no `--standalone`) with `parentID`, the Task/Attempt title, the role's agent, the model, `permissions: []` (always: a child otherwise inherits the parent session's rules) and `metadata.workflow_skills.task_id`. The id is written to the Task before launch.
 2. `session.move` into the Task's working tree, then `session.get` to read it back. A mismatch fails the Attempt as infrastructure (`failure_class: session_move_failed`), launches no worker, and archives the stray child on the service.
-3. `opencode run --session <id> --format json --agent ... --model ...` without `--standalone`. Export and archive calls also go through the service.
+3. `opencode run --server <host> --session <id> --format json --agent ... --model ...` without `--standalone`. Export and archive calls also go through the host.
 
 Retries stay nested under the chat that launched the Task. A same-Session `retry` or `resume` continues the existing child on the service (no new `session.create`, never `--standalone`), so the new Attempt wakes the same parent. `retry --new-session` creates a new linked child under the same parent, with the same create contract as the first launch (`permissions: []`, moved into the Task tree). If that parent no longer exists, the new child nests under the current caller when it is linkable; otherwise the retry runs standalone with `link_fallback_reason: parent_not_found`. Either way a `link_parent_gone` event names the old and new parent, and the superseded linked Session is not archived. Linked Sessions are never archived (terminal decisions, `--new-session`, the `archive` sweep): each skip is a `session_archive_skipped` event.
 
@@ -47,10 +55,11 @@ If the service dies or restarts while a linked Attempt runs, the runner notices 
 
 ## Live smoke check (after an OpenCode upgrade)
 
-Run against the background service with throwaway sessions only. `P` is a parent you create for the check, never a real chat.
+Run against the host server with throwaway sessions only: `S` is the `server` `link-status --json` reports from inside the chat, and every `opencode` call below takes `--server $S`. `P` is a parent you create for the check, never a real chat.
 
 ```bash
-P=$(opencode api session.create --data '{"title":"smoke parent"}' | jq -r .data.id)
+S=$(opencode-delegate link-status --json | jq -r .server)
+P=$(opencode api --server $S session.create --data '{"title":"smoke parent"}' | jq -r .data.id)
 ```
 
 1. **A child on the service wakes its parent.** Create `C` with `{"parentID":"'$P'","permissions":[]}`, run `opencode run --session $C "reply OK"` (no `--standalone`), then `opencode session export $P`: the parent holds a `background-result` message and its last assistant message has `finish: "stop"`.

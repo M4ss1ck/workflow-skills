@@ -542,13 +542,14 @@ print_watch() {
 # the server process that ran the child. Run through a private server, that
 # wake starts inside the worker's server and is aborted when it exits (the
 # parent's turn ends with finish: error, verified on 2.4.6). So run, export and
-# every API call for a linked Session go to the shared background service, the
-# server that hosts the parent. On 2.4.6, killing the `opencode run` client
-# also aborted the turn on the service, so the process-group kill still stops
-# a linked worker.
+# every API call for a linked Session go to the server that hosts the parent
+# (--server, see resolve_host_server), which need not be the background
+# service: OpenChamber hosts its chats in its own server. On 2.4.6, killing the
+# `opencode run` client also aborted the turn on the server, so the
+# process-group kill still stops a linked worker.
 #
-# oc_flags carries the choice: (--standalone) for unlinked Tasks, empty for
-# linked ones; use_task_server sets it from the Task record.
+# oc_flags carries the choice: (--standalone) for unlinked Tasks, svc_flags
+# (--server <host>) for linked ones; use_task_server sets both from the Task.
 #
 # Session state is read back with `opencode session export` on the same
 # server. The export is the provider's own record: every query is best-effort
@@ -605,10 +606,21 @@ provider_export() {
 link_mode="standalone"
 link_reason=""
 link_parent=""
+# The server that hosts the parent session (link_server) and the flags that
+# reach it (svc_flags). Empty flags mean the background service: Tasks linked
+# before host discovery recorded no server_url.
+link_server=""
+svc_flags=()
+
+set_link_server() {
+  link_server="$1"
+  if [ -n "$1" ]; then svc_flags=(--server "$1"); else svc_flags=(); fi
+}
 
 use_task_server() {
   if [ "$(json_read "$1/task.json" '.server // "standalone"' 2>/dev/null)" = "service" ]; then
-    oc_flags=()
+    set_link_server "$(json_read "$1/task.json" '.server_url // ""' 2>/dev/null)"
+    oc_flags=(${svc_flags[@]+"${svc_flags[@]}"})
   else
     oc_flags=(--standalone)
   fi
@@ -626,7 +638,7 @@ valid_session_id() {
 provider_service_session() {
   local out
   valid_session_id "$1" || return 1
-  out="$(opencode api session.get --param "sessionID=$1" 2>/dev/null)" || return 1
+  out="$(opencode api ${svc_flags[@]+"${svc_flags[@]}"} session.get --param "sessionID=$1" 2>/dev/null)" || return 1
   printf '%s' "$out" | jq -ce '.data // . | select(type == "object" and .id != null)' 2>/dev/null
 }
 
@@ -643,7 +655,7 @@ provider_create_linked() {
     --argjson model "$model_ref" --arg task "$3" \
     '{parentID: $parent, title: $title, agent: $agent, model: $model, permissions: [],
       metadata: {workflow_skills: {skill: "opencode-subagent", task_id: $task}}}')"
-  out="$(opencode api session.create --data "$payload" 2>/dev/null)" || return 1
+  out="$(opencode api ${svc_flags[@]+"${svc_flags[@]}"} session.create --data "$payload" 2>/dev/null)" || return 1
   printf '%s' "$out" | jq -re '(.data // .) | .id // empty' 2>/dev/null
 }
 
@@ -652,7 +664,7 @@ provider_create_linked() {
 # non-zero unless the Session now reports exactly that directory.
 link_session_to_tree() {
   local dir="$1" sid="$2" tree="$3" got ok=false
-  opencode api session.move --param "sessionID=$sid" \
+  opencode api ${svc_flags[@]+"${svc_flags[@]}"} session.move --param "sessionID=$sid" \
     --data "$(jq -cn --arg d "$tree" '{directory: $d}')" >/dev/null 2>&1 || true
   got="$(provider_service_session "$sid" | jq -r '.location.directory // .directory // ""' 2>/dev/null || true)"
   if [ -n "$got" ] && { [ "$got" = "$tree" ] \
@@ -665,8 +677,8 @@ link_session_to_tree() {
   [ "$ok" = true ]
 }
 
-# Linked Sessions need OpenCode 2.4: session.create with a parentID and
-# session.move, through `opencode api` on the background service.
+# Linked Sessions need OpenCode 2.4 on the CLI and the host server:
+# session.create with a parentID and session.move, through `opencode api`.
 link_min_version="2.4"
 
 opencode_supports_link() {
@@ -684,9 +696,9 @@ probe_service() {
   err="$(mktemp)"
   # Bounded: a CLI that cannot reach its service may try to start one and hang.
   if command -v timeout >/dev/null 2>&1; then
-    out="$(timeout "${OPENCODE_SUBAGENT_PROBE_TIMEOUT:-15}" opencode api session.get --param "sessionID=$1" 2>"$err")" || rc=$?
+    out="$(timeout "${OPENCODE_SUBAGENT_PROBE_TIMEOUT:-15}" opencode api ${svc_flags[@]+"${svc_flags[@]}"} session.get --param "sessionID=$1" 2>"$err")" || rc=$?
   else
-    out="$(opencode api session.get --param "sessionID=$1" 2>"$err")" || rc=$?
+    out="$(opencode api ${svc_flags[@]+"${svc_flags[@]}"} session.get --param "sessionID=$1" 2>"$err")" || rc=$?
   fi
   if [ "$rc" -eq 0 ] && printf '%s' "$out" | jq -e '.data // . | select(type == "object" and .id != null)' >/dev/null 2>&1; then
     rm -f "$err"; echo found; return 0
@@ -695,17 +707,65 @@ probe_service() {
   case "$out" in *NotFound*|*"HTTP "[1-5][0-9][0-9]*) echo not_found ;; *) echo unreachable ;; esac
 }
 
-# Why a new Session here cannot be linked, or nothing when it can.
+# The server hosting the calling chat. Every OpenCode server on a machine
+# shares one session database, so any of them answers session.get for the
+# parent; only the server that hosts it wakes it and shows the child live
+# (OpenChamber runs its own server beside the background service). The host
+# is the nearest ancestor of this shell that listens on a TCP port and knows
+# the parent: OpenCode runs the bash tool inside the server process.
+# OPENCODE_SUBAGENT_SERVER names it explicitly instead.
+listen_ports() {
+  if command -v ss >/dev/null 2>&1; then
+    ss -ltnpH 2>/dev/null | awk -v p="pid=$1," 'index($0, p) { n = split($4, a, ":"); print a[n] }'
+  elif command -v lsof >/dev/null 2>&1; then
+    lsof -nP -a -p "$1" -iTCP -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9][0-9]*\)$/\1/p'
+  fi
+}
+
+discover_host_server() {
+  local pid="$PPID" hops=0 port
+  while [ -n "$pid" ] && [ "$pid" -gt 1 ] 2>/dev/null && [ "$hops" -lt 32 ]; do
+    for port in $(listen_ports "$pid" | sort -un); do
+      set_link_server "http://127.0.0.1:$port"
+      if [ "$(probe_service "$OPENCODE_SESSION_ID")" = found ]; then echo "$link_server"; return 0; fi
+    done
+    pid="$(ps -o ppid= -p "$pid" 2>/dev/null | tr -d ' ')"; hops=$((hops + 1))
+  done
+  return 1
+}
+
+# Sets link_server/svc_flags in this shell; call it directly, never in $(...).
+resolve_host_server() {
+  local url=""
+  if [ -n "${OPENCODE_SUBAGENT_SERVER:-}" ]; then url="$OPENCODE_SUBAGENT_SERVER"
+  elif valid_session_id "${OPENCODE_SESSION_ID:-}"; then url="$(discover_host_server || true)"
+  fi
+  set_link_server "$url"
+}
+
+# The host server's version, from the CLI's mismatch warning; none means the
+# server matches the CLI.
+host_server_version() {
+  local v
+  v="$(opencode api ${svc_flags[@]+"${svc_flags[@]}"} session.get --param "sessionID=$1" 2>&1 >/dev/null \
+    | sed -n 's/.*has version \([0-9][0-9.]*\).*/\1/p' | head -1)"
+  echo "${v:-${opencode_cli_version:-$(opencode_version)}}"
+}
+
+# Why a new Session here cannot be linked, or nothing when it can. Run
+# resolve_host_server first.
 link_unavailable_reason() {
   local v="${opencode_cli_version:-$(opencode_version)}"
   opencode_supports_link "$v" || { echo unsupported_opencode; return 0; }
   [ -n "${OPENCODE_SESSION_ID:-}" ] || { echo no_parent_env; return 0; }
   valid_session_id "$OPENCODE_SESSION_ID" || { echo parent_not_found; return 0; }
+  [ -n "$link_server" ] || { echo host_not_found; return 0; }
   case "$(probe_service "$OPENCODE_SESSION_ID")" in
     found) ;;
-    not_found) echo parent_not_found ;;
-    *) echo service_unreachable ;;
+    not_found) echo parent_not_found; return 0 ;;
+    *) echo service_unreachable; return 0 ;;
   esac
+  opencode_supports_link "$(host_server_version "$OPENCODE_SESSION_ID")" || echo unsupported_opencode
 }
 
 # The effective setting: the --link/--no-link flag, else the key, validated.
@@ -731,6 +791,7 @@ resolve_link() {
   link_mode="standalone"; link_reason=""; link_parent=""
   setting="$(link_setting)" || exit 2
   [ "$setting" = auto ] || return 0
+  resolve_host_server
   link_reason="$(link_unavailable_reason)"
   if [ -n "$link_reason" ]; then
     [ "$link_flag" != on ] \
@@ -742,7 +803,7 @@ resolve_link() {
 }
 
 do_link_status() {
-  local value src setting version supported=false parent_env=false service="not_checked" reason="" would=false
+  local value src setting version supported=false parent_env=false service="not_checked" reason="" would=false server_version=""
   IFS=$'\x1f' read -r value src <<<"$(config_entry "$link_key" "$default_link")"
   setting="$(link_setting)" || exit 2
   if command -v opencode >/dev/null 2>&1; then version="$(opencode_version)"; else version=""; fi
@@ -751,26 +812,24 @@ do_link_status() {
   if [ "$setting" = off ]; then
     reason="off"
   else
-    if [ -n "$version" ] && [ "$supported" = true ]; then
-      case "$(probe_service "${OPENCODE_SESSION_ID:-ses_link_status_probe}")" in
-        unreachable) service=unreachable ;;
-        found) service=reachable ;;
-        *) service=reachable; [ "$parent_env" = false ] || service=reachable_parent_not_found ;;
-      esac
-    fi
-    if [ "$supported" != true ]; then reason=unsupported_opencode
-    elif [ "$parent_env" != true ]; then reason=no_parent_env
-    elif [ "$service" = unreachable ]; then reason=service_unreachable
-    elif [ "$service" = reachable_parent_not_found ]; then reason=parent_not_found
-    else would=true
-    fi
+    resolve_host_server
+    reason="$(link_unavailable_reason)"
+    case "$reason" in
+      '') would=true; service=reachable ;;
+      service_unreachable) service=unreachable ;;
+      parent_not_found) service=reachable_parent_not_found ;;
+      host_not_found) service=host_not_found ;;
+      unsupported_opencode) [ -z "$link_server" ] || { service=reachable; supported=false; } ;;
+    esac
+    [ -z "$link_server" ] || server_version="$(host_server_version "$OPENCODE_SESSION_ID")"
   fi
   if [ "$json_out" -eq 1 ]; then
     jq -n --arg k "$link_key" --arg v "$value" --arg s "${src:-default}" --arg f "$link_flag" \
       --argjson pe "$parent_env" --arg svc "$service" --arg ver "$version" --argjson sup "$supported" \
-      --arg min "$link_min_version" --argjson w "$would" --arg r "$reason" \
+      --arg min "$link_min_version" --argjson w "$would" --arg r "$reason" --arg url "$link_server" --arg sv "$server_version" \
       '{key: $k, value: $v, source: $s, flag: (if $f == "" then null else $f end),
-        parent_env: $pe, service: $svc,
+        parent_env: $pe, service: $svc, server: (if $url == "" then null else $url end),
+        server_version: (if $sv == "" then null else $sv end),
         opencode_version: (if $ver == "" then null else $ver end), min_version: $min, version_ok: $sup,
         would_link: $w, reason: (if $r == "" then null else $r end)}'
   else
@@ -778,7 +837,7 @@ do_link_status() {
     else echo "link: standalone ($reason)"; fi
     echo "$link_key: $value (${src:-default})$(case "$link_flag" in on) echo ", overridden by --link" ;; off) echo ", overridden by --no-link" ;; esac)"
     echo "OPENCODE_SESSION_ID: $([ "$parent_env" = true ] && echo set || echo unset)"
-    echo "service: $service"
+    echo "service: $service${link_server:+ ($link_server${server_version:+, $server_version})}"
     echo "opencode: ${version:-not found} (linked needs >= $link_min_version)"
   fi
 }
@@ -788,9 +847,10 @@ record_link() {
   local dir="$1" server=standalone
   [ "$link_mode" != linked ] || server=service
   task_update "$dir" '.link = $l | .server = $s
+      | .server_url = (if $s == "service" and $u != "" then $u else null end)
       | .parent_session_id = (if $p == "" then null else $p end)
       | .link_fallback_reason = (if $r == "" then null else $r end)' \
-    --arg l "$link_mode" --arg s "$server" --arg p "$link_parent" --arg r "$link_reason"
+    --arg l "$link_mode" --arg s "$server" --arg u "$link_server" --arg p "$link_parent" --arg r "$link_reason"
   if [ -n "$link_reason" ]; then
     event_append "$dir" link_fallback "$(jq -c -n --arg r "$link_reason" '{reason: $r}')"
   fi
@@ -838,7 +898,7 @@ fail_linked_move() {
 provider_interrupt_session() {
   local out got
   valid_session_id "$1" || return 1
-  out="$(opencode api session.interrupt --param "sessionID=$1" 2>/dev/null)" || return 1
+  out="$(opencode api ${svc_flags[@]+"${svc_flags[@]}"} session.interrupt --param "sessionID=$1" 2>/dev/null)" || return 1
   got="$(printf '%s' "$out" | jq -r 'if type == "object" and has("data") then .data else . end | if type == "object" then .interrupted else . end
     | if type == "boolean" then tostring else empty end' 2>/dev/null)"
   case "$got" in true|false) echo "$got" ;; *) return 1 ;; esac
@@ -848,6 +908,7 @@ provider_interrupt_session() {
 interrupt_linked_session() {
   local dir="$1" sid="$2" reason="$3" got
   task_linked "$dir" && [ -n "$sid" ] && [ "$sid" != "null" ] || return 0
+  use_task_server "$dir"
   if got="$(provider_interrupt_session "$sid")"; then
     event_append "$dir" session_interrupted \
       "$(jq -c -n --arg s "$sid" --argjson i "$got" --arg r "$reason" '{session_id: $s, interrupted: $i, reason: $r}')" || true
@@ -869,6 +930,7 @@ service_lost_in() {
 linked_attempt_lost() {
   local dir="$1" sid
   if ! task_linked "$dir"; then echo "interrupted|inspect_diff"; return 0; fi
+  use_task_server "$dir"
   sid="$(json_read "$dir/task.json" '.session_id // ""')"
   if [ -z "$sid" ] || [ "$(probe_service "$sid")" != "found" ]; then
     echo "service_unavailable|retry_new_session"; return 0
@@ -1965,7 +2027,7 @@ do_launch() {
 
   local adir sid="" tree="${cwd:-$PWD}"
   if [ "$link_mode" = linked ] && [ -z "$resume" ]; then
-    oc_flags=()
+    oc_flags=(${svc_flags[@]+"${svc_flags[@]}"})
     local link_parent_was="$link_parent"
     if ! sid="$(create_linked_session "$task_dir" "$link_parent" "$agent_name $task_id/attempt_001")"; then
       link_mode="standalone"; link_reason="create_failed"; link_parent=""; sid=""
@@ -1974,7 +2036,7 @@ do_launch() {
     fi
   fi
   record_link "$task_dir"
-  [ "$link_mode" != linked ] || oc_flags=()
+  [ "$link_mode" != linked ] || oc_flags=(${svc_flags[@]+"${svc_flags[@]}"})
   [ -z "$sid" ] || resume="$sid"
   adir="$(attempt_create "$task_dir" 1 initial "" "$resume" "$reason" "$spec")"
   attempt_register "$task_dir" attempt_001
@@ -2117,7 +2179,7 @@ do_retry() {
         event_append "$task_dir" session_archived \
           "$(jq -c -n --arg s "$superseded" '{session_id: $s, root_session_id: $s}')"
       fi
-      oc_flags=()
+      oc_flags=(${svc_flags[@]+"${svc_flags[@]}"})
     else
       set_session_archived "$task_dir" "$superseded" true || true
     fi
