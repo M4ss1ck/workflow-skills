@@ -3,7 +3,7 @@
 set -euo pipefail
 
 # Per-call test overrides, never inherited from the host running the suite.
-unset TEST_XDG_CONFIG_HOME TEST_OPENCODE_CONFIG_DIR TEST_OPENCODE_SESSION_ID
+unset TEST_XDG_CONFIG_HOME TEST_OPENCODE_CONFIG_DIR TEST_OPENCODE_SESSION_ID TEST_OPENCODE_SUBAGENT_SERVER
 # Ambient OpenCode host variables (OPENCODE_SESSION_ID inside OpenChamber, the
 # TUI or the web app) and OPENCODE_SUBAGENT_* overrides would silently switch
 # the mode under test. Linked tests set them explicitly through run_delegate.
@@ -45,7 +45,10 @@ run_delegate() {
   STUB_PARENTS="${STUB_PARENTS:-}" \
   STUB_CREATE_FAIL="${STUB_CREATE_FAIL:-0}" \
   STUB_MOVE_FAIL="${STUB_MOVE_FAIL:-0}" \
+  STUB_SERVER_VERSION="${STUB_SERVER_VERSION:-}" \
+  STUB_LISTEN_PID="${STUB_LISTEN_PID:-}" \
   OPENCODE_SESSION_ID="${TEST_OPENCODE_SESSION_ID:-}" \
+  OPENCODE_SUBAGENT_SERVER="${TEST_OPENCODE_SUBAGENT_SERVER-http://stub.host:4096}" \
   XDG_STATE_HOME="$stub_dir/state" \
   XDG_CONFIG_HOME="${TEST_XDG_CONFIG_HOME:-$stub_dir/config}" \
   OPENCODE_CONFIG_DIR="${TEST_OPENCODE_CONFIG_DIR:-}" \
@@ -82,6 +85,20 @@ if [ "${1:-}" = "--version" ]; then
   exit 0
 fi
 store_of() { printf '%s/sessions/%s.jsonl' "$STUB_DIR" "$(printf '%s' "$1" | tr -c 'A-Za-z0-9_' '_')"; }
+
+# `--server URL` names the server a call goes to. The stub records the command
+# and URL in opencode-server.log, drops the pair, and, like the real CLI, warns
+# on stderr when that server's version (STUB_SERVER_VERSION) differs.
+server="" args=()
+while [ $# -gt 0 ]; do
+  if [ "$1" = "--server" ]; then server="${2:-}"; shift 2; else args+=("$1"); shift; fi
+done
+set -- ${args[@]+"${args[@]}"}
+mkdir -p "${STUB_DIR}/sessions"
+printf '%s %s %s\n' "${1:-}" "${2:-}" "${server:--}" >>"${STUB_DIR}/opencode-server.log"
+if [ -n "$server" ] && [ -n "${STUB_SERVER_VERSION:-}" ]; then
+  echo "Warning: Server at $server has version $STUB_SERVER_VERSION; this client is ${STUB_VERSION:-2.4.6}. Continuing anyway." >&2
+fi
 
 # Linked-session invariant: a session the stub created with a parentID must
 # never be touched through --standalone (the parent's wake would die with the
@@ -318,6 +335,16 @@ msg i idle
 exit 0
 STUB
 chmod +x "$stub_dir/opencode"
+
+# --- stub: ss ----------------------------------------------------------------
+# Host discovery lists listening sockets with `ss -ltnpH`; the stub reports one
+# loopback listener on port 4242 owned by STUB_LISTEN_PID, and nothing else.
+cat >"$stub_dir/ss" <<'STUB'
+#!/usr/bin/env bash
+[ -z "${STUB_LISTEN_PID:-}" ] \
+  || echo "LISTEN 0 511 127.0.0.1:4242 0.0.0.0:* users:((\"opencode\",pid=$STUB_LISTEN_PID,fd=30))"
+STUB
+chmod +x "$stub_dir/ss"
 
 oc="$repo_root/skills/opencode-subagent/scripts/delegate.sh"
 oc_agent="$stub_dir/config/opencode/agent/workflow-worker.md"
@@ -2434,8 +2461,14 @@ jq -e --arg t "$link_task" '.parentID == "ses_parent" and .permissions == [] and
     and .model == {providerID: "prov", id: "mod-1"} and .title == "workflow-worker \($t)/attempt_001"
     and .metadata.workflow_skills.task_id == $t' "$stub_dir/opencode-create.jsonl" >/dev/null \
   || fail "opencode: linked create payload wrong: $(cat "$stub_dir/opencode-create.jsonl")"
-jq -e '.link == "linked" and .server == "service" and .parent_session_id == "ses_parent" and .link_fallback_reason == null' "$td/task.json" >/dev/null \
+jq -e '.link == "linked" and .server == "service" and .parent_session_id == "ses_parent" and .link_fallback_reason == null
+    and .server_url == "http://stub.host:4096"' "$td/task.json" >/dev/null \
   || fail "opencode: linked Task record wrong: $(cat "$td/task.json")"
+# The host server, not the background service, creates, moves and runs the child.
+for call in 'api session.create' 'api session.move' 'run --format'; do
+  grep -qx "$call http://stub.host:4096" "$stub_dir/opencode-server.log" \
+    || fail "opencode: linked '$call' not sent to the host server: $(cat "$stub_dir/opencode-server.log")"
+done
 last_event "$td" session_linked | grep -q '"session_id":"ses_child"' || fail "opencode: no session_linked event"
 last_event "$td" session_moved | grep -q '"ok":true' || fail "opencode: no session_moved event"
 grep -n 'session.move' "$stub_dir/opencode-api.args" | grep -q 'sessionID=ses_child' || fail "opencode: linked session not moved"
@@ -2586,7 +2619,7 @@ jq -e '.would_link == true and .reason == null and .service == "reachable" and .
     and .opencode_version == "2.4.6" and .value == "auto" and .source == "default"' <<<"$ls_" >/dev/null \
   || fail "opencode: link-status (linkable) wrong: $ls_"
 ls_="$(run_delegate "$oc" link-status --json)"
-jq -e '.would_link == false and .reason == "no_parent_env" and .service == "reachable" and .parent_env == false' <<<"$ls_" >/dev/null \
+jq -e '.would_link == false and .reason == "no_parent_env" and .service == "not_checked" and .parent_env == false' <<<"$ls_" >/dev/null \
   || fail "opencode: link-status (no env) wrong: $ls_"
 ls_="$(TEST_OPENCODE_SESSION_ID=ses_ghost run_delegate "$oc" link-status --json)"
 jq -e '.reason == "parent_not_found"' <<<"$ls_" >/dev/null || fail "opencode: link-status (ghost) wrong: $ls_"
@@ -2598,6 +2631,40 @@ ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate 
 jq -e '.would_link == false and .reason == "off" and .flag == "off"' <<<"$ls_" >/dev/null || fail "opencode: link-status --no-link wrong: $ls_"
 ls_="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate "$oc" link-status)"
 grep -q '^link: linked' <<<"$ls_" || fail "opencode: link-status text lacks verdict: $ls_"
+
+# Host discovery: without OPENCODE_SUBAGENT_SERVER the host is the nearest
+# ancestor listening on a port whose server knows the parent. Every OpenCode
+# server shares one database, so the background service also knows the parent,
+# but only the host wakes it and shows the child live.
+: >"$stub_dir/opencode-server.log"
+out="$(TEST_OPENCODE_SUBAGENT_SERVER= STUB_LISTEN_PID=$$ TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent \
+  STUB_SESSION=ses_found run_delegate "$oc" run --json --model t/m "discovered host")"
+td="$(taskdir_of "$(jq -r .task_id <<<"$out")")"
+jq -e '.link == "linked" and .server_url == "http://127.0.0.1:4242"' "$td/task.json" >/dev/null \
+  || fail "opencode: discovered host not recorded: $(cat "$td/task.json")"
+grep -qx 'run --format http://127.0.0.1:4242' "$stub_dir/opencode-server.log" \
+  || fail "opencode: linked run not sent to the discovered host: $(cat "$stub_dir/opencode-server.log")"
+ls_="$(TEST_OPENCODE_SUBAGENT_SERVER= STUB_LISTEN_PID=$$ TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent \
+  run_delegate "$oc" link-status --json)"
+jq -e '.would_link == true and .server == "http://127.0.0.1:4242"' <<<"$ls_" >/dev/null \
+  || fail "opencode: link-status lacks the discovered host: $ls_"
+# No listening ancestor: standalone, host_not_found, nothing created.
+: >"$stub_dir/opencode-create.jsonl"
+out="$(TEST_OPENCODE_SUBAGENT_SERVER= TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent \
+  STUB_SESSION=ses_nohost run_delegate "$oc" run --json --model t/m "no host")"
+jq -e '.link_fallback_reason == "host_not_found" and .server == "standalone" and .server_url == null' \
+  "$(taskdir_of "$(jq -r .task_id <<<"$out")")/task.json" >/dev/null \
+  || fail "opencode: host_not_found not recorded: $(cat "$(taskdir_of "$(jq -r .task_id <<<"$out")")/task.json")"
+[ ! -s "$stub_dir/opencode-create.jsonl" ] || fail "opencode: created a linked session with no host server"
+# The host's own version gates linking, not the CLI's (a 2.1 service under a 2.5 CLI).
+out="$(STUB_SERVER_VERSION=2.1.1 TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent \
+  STUB_SESSION=ses_oldhost run_delegate "$oc" run --json --model t/m "old host")"
+jq -e '.link_fallback_reason == "unsupported_opencode"' "$(taskdir_of "$(jq -r .task_id <<<"$out")")/task.json" >/dev/null \
+  || fail "opencode: an old host server was linked"
+[ ! -s "$stub_dir/opencode-create.jsonl" ] || fail "opencode: created a linked session on a 2.1 host"
+ls_="$(STUB_SERVER_VERSION=2.1.1 TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent run_delegate "$oc" link-status --json)"
+jq -e '.reason == "unsupported_opencode" and .server_version == "2.1.1" and .version_ok == false' <<<"$ls_" >/dev/null \
+  || fail "opencode: link-status hides the old host version: $ls_"
 
 # --- stopping linked workers (#30) -------------------------------------------
 # linked_start SESSION [ENV...] -> task id of a long-running linked Task.
