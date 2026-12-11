@@ -14,6 +14,8 @@ mkdir -p "$tmp_home"
 export XDG_DATA_HOME="$tmp_home/.local/share"
 export XDG_CONFIG_HOME="$tmp_home/.config"
 export XDG_STATE_HOME="$tmp_home/.local/state"
+# Nor the developer's Claude Code config dir: the mod link must land in the sandbox.
+unset CLAUDE_CONFIG_DIR
 
 fail() { echo "FAIL  $1" >&2; exit 1; }
 
@@ -584,5 +586,106 @@ HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --copy </dev/nul
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-context-watch </dev/null >/dev/null
 [ ! -e "$XDG_DATA_HOME/workflow-skills/context-watch-shim.sh" ] && [ ! -e "$XDG_DATA_HOME/workflow-skills/context-watch" ] \
   || fail "--remove-context-watch left owned files behind"
+
+# opencode-mod: install.sh links the plugin where Claude Code loads it as
+# opencode-mod@skills-dir, and re-runs, copy, removal and doctor all own it.
+mod="$tmp_home/.claude/skills/opencode-mod"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ -L "$mod" ] && [ "$(readlink "$mod")" = "$repo_root/plugins/opencode-mod" ] || fail "opencode-mod is not linked to the checkout"
+[ -f "$mod/.claude-plugin/plugin.json" ] && [ -f "$mod/hooks/hooks.json" ] || fail "the linked opencode-mod has no plugin manifest or hooks.json"
+grep -q '"./register.js"' "$mod/hooks/hooks.json" || fail "opencode-mod's hooks.json does not load the module"
+! grep -q '"modules"' "$repo_root/hooks/hooks.json" || fail "the workflow-skills plugin still loads the mod: a second registration of both types"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ -L "$mod" ] && [ "$(readlink "$mod")" = "$repo_root/plugins/opencode-mod" ] || fail "re-running install.sh broke the opencode-mod link"
+[ "$(find "$tmp_home/.claude/skills" -maxdepth 1 -name 'opencode-mod*' | wc -l)" -eq 1 ] || fail "re-running install.sh left more than one opencode-mod entry"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
+echo "$out" | grep -q "^mod .*ok .*opencode-mod@skills-dir" || fail "--doctor does not report the linked mod: $out"
+
+# The engine the mod resolves from that link, in a real shell: the checkout's
+# delegate.sh through the symlink, else opencode-delegate on PATH, else 127.
+if command -v node >/dev/null 2>&1; then
+  resolve="$(node -e "import(process.argv[1]).then(m => process.stdout.write(m.RESOLVE_SCRIPT))" "$repo_root/plugins/opencode-mod/hooks/register.js")"
+  got="$(PATH=/usr/bin:/bin bash -c "$resolve" resolve "$mod")"
+  [ "$got" = "$(cd "$repo_root/skills/opencode-subagent/scripts" && pwd -P)/delegate.sh" ] || fail "the mod did not resolve the checkout's delegate.sh: $got"
+  lone="$tmp_root/lone mod"
+  cp -R "$repo_root/plugins/opencode-mod" "$lone"
+  got="$(PATH="$tmp_home/.local/bin:/usr/bin:/bin" bash -c "$resolve" resolve "$lone")"
+  [ "$got" = "$tmp_home/.local/bin/opencode-delegate" ] || fail "a lone mod copy did not fall back to opencode-delegate on PATH: $got"
+  set +e; PATH=/usr/bin:/bin bash -c "$resolve" resolve "$lone" >/dev/null; code=$?; set -e
+  [ "$code" -eq 127 ] || fail "with no engine the resolver exited $code, not 127"
+else
+  echo "SKIP  node not on PATH: the mod's engine resolver was not exercised in a shell" >&2
+fi
+
+# --no-mod leaves no link; --copy owns a marked copy that a later run replaces
+rm -rf "$mod"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --no-mod </dev/null >/dev/null
+[ ! -e "$mod" ] || fail "--no-mod still installed opencode-mod"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --copy </dev/null >/dev/null
+[ -d "$mod" ] && [ ! -L "$mod" ] && [ -f "$mod/.installed-by-workflow-skills" ] && [ -f "$mod/hooks/register.js" ] \
+  || fail "--copy did not install an owned opencode-mod copy"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
+echo "$out" | grep -q "^mod .*ok .*a copy" || fail "--doctor does not report a current opencode-mod copy: $out"
+echo "// stale" >>"$mod/hooks/register.js"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
+echo "$out" | grep -q "^mod .*WARN .*stale copy" || fail "--doctor does not flag a stale opencode-mod copy: $out"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ -L "$mod" ] || fail "a symlink install did not replace the owned opencode-mod copy"
+
+# a directory of the same name that is not ours is never touched
+rm -rf "$mod"; mkdir -p "$mod"; echo mine >"$mod/keep"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null 2>&1)"
+[ -f "$mod/keep" ] && [ ! -L "$mod" ] || fail "install.sh replaced a foreign opencode-mod directory"
+echo "$out" | grep -q 'opencode-mod NOT installed: .* is not managed by workflow-skills' || fail "a foreign opencode-mod was not reported: $out"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-mod </dev/null >/dev/null 2>&1
+[ -f "$mod/keep" ] || fail "--remove-mod deleted a foreign opencode-mod directory"
+rm -rf "$mod"
+
+# --remove-mod deletes only our link; the routing and context-watch hooks stay
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+before="$(cat "$settings")"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-mod </dev/null >/dev/null
+[ ! -e "$mod" ] && [ ! -L "$mod" ] || fail "--remove-mod left the opencode-mod link"
+[ "$(cat "$settings")" = "$before" ] || fail "--remove-mod changed the Claude Code settings hooks"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
+echo "$out" | grep -q "^mod .*none" || fail "--doctor does not report a missing mod: $out"
+
+# a marketplace install of opencode-mod wins: install.sh drops its own link
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+mkdir -p "$tmp_home/.claude/plugins"
+echo '{"version": 2, "plugins": {"opencode-mod@workflow-skills": [{"installPath": "/x"}]}}' >"$tmp_home/.claude/plugins/installed_plugins.json"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ ! -e "$mod" ] && [ ! -L "$mod" ] || fail "install.sh kept its link beside a marketplace opencode-mod (types would register twice)"
+rm -f "$tmp_home/.claude/plugins/installed_plugins.json"
+
+# the same holds under CLAUDE_CONFIG_DIR: link and marketplace check both follow it
+cfg="$tmp_home/alt-claude"
+mkdir -p "$cfg/plugins"
+HOME="$tmp_home" CLAUDE_CONFIG_DIR="$cfg" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ -L "$cfg/skills/opencode-mod" ] || fail "install.sh did not link opencode-mod under CLAUDE_CONFIG_DIR"
+echo '{"version": 2, "plugins": {"opencode-mod@workflow-skills": [{"installPath": "/x"}]}}' >"$cfg/plugins/installed_plugins.json"
+HOME="$tmp_home" CLAUDE_CONFIG_DIR="$cfg" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ ! -e "$cfg/skills/opencode-mod" ] && [ ! -L "$cfg/skills/opencode-mod" ] \
+  || fail "a marketplace opencode-mod under CLAUDE_CONFIG_DIR was not detected"
+rm -rf "$cfg"
+
+# a user's own link to some other plugins/opencode-mod (not a workflow-skills checkout) is never ours
+mkdir -p "$tmp_home/fork/plugins/opencode-mod"
+rm -rf "$mod"; ln -s "$tmp_home/fork/plugins/opencode-mod" "$mod"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-mod </dev/null >/dev/null 2>&1 || true
+[ -L "$mod" ] && [ "$(readlink "$mod")" = "$tmp_home/fork/plugins/opencode-mod" ] \
+  || fail "--remove-mod removed a link that is not to a workflow-skills checkout"
+rm -f "$mod"; rm -rf "$tmp_home/fork"
+
+# a dangling link to plugins/opencode-mod (the checkout moved or was deleted) is ours to replace
+rm -rf "$mod"; ln -s "$tmp_home/gone/plugins/opencode-mod" "$mod"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ "$(readlink "$mod")" = "$repo_root/plugins/opencode-mod" ] || fail "install.sh did not replace a dangling opencode-mod link"
+
+# --remove-hooks is the Claude Code uninstall: it takes the mod with it
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ -L "$mod" ] || fail "install.sh did not relink opencode-mod"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-hooks --agent claude </dev/null >/dev/null
+[ ! -e "$mod" ] && [ ! -L "$mod" ] || fail "--remove-hooks left the opencode-mod link"
 
 echo "Installer tests passed."

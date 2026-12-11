@@ -1,0 +1,8 @@
+{
+  "name": "opencode-mod",
+  "description": "OpenCode workers as native Claude Code subagents: opencode-worker and opencode-researcher, each an opencode-delegate Task underneath.",
+  "author": {
+    "name": "massick",
+    "email": "4ndyraul@gmail.com"
+  }
+}

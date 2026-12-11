@@ -46,6 +46,7 @@ npx skills add . -g -a claude-code -a codex -a gemini-cli -a opencode --skill '*
 /plugin marketplace add https://github.com/M4ss1ck/workflow-skills.git
 /plugin install workflow-skills@workflow-skills
 /plugin install context-watch@workflow-skills    # optional: the context-size warning hook alone
+/plugin install opencode-mod@workflow-skills     # optional: OpenCode workers as native subagents (needs opencode-delegate on PATH)
 ```
 
 ### Codex plugin
@@ -70,11 +71,15 @@ scripts/install.sh --list-agents
 scripts/install.sh --doctor         # check CLIs, the worker, /orchestrate, /compare, /frugal, model-compare, and routing
 scripts/install.sh --no-hooks       # skip every hook (delegation routing and context-watch)
 scripts/install.sh --no-context-watch               # skip only the context-watch hook
-scripts/install.sh --remove-hooks --agent claude   # remove only the hooks it added
+scripts/install.sh --remove-hooks --agent claude   # remove only the hooks and the opencode-mod plugin it added
 scripts/install.sh --remove-context-watch          # remove only the context-watch hook
+scripts/install.sh --no-mod                        # skip the opencode-mod Claude Code plugin
+scripts/install.sh --remove-mod                    # remove only the opencode-mod plugin it added
 ```
 
 `--copy` installs one self-contained `opencode-subagent` runtime under `${XDG_DATA_HOME:-~/.local/share}/workflow-skills/`, so the `opencode-delegate` command and the hooks keep working after the clone is moved or deleted. Symlink mode runs the clone directly.
+
+For Claude Code, the same run also sets up the `opencode-mod` plugin (OpenCode workers as the native subagent types `opencode-mod:opencode-worker` and `opencode-mod:opencode-researcher`): it links `plugins/opencode-mod` to `~/.claude/skills/opencode-mod` (under `CLAUDE_CONFIG_DIR` when set), which Claude Code loads on its own from the next session, live from the clone. `--copy` copies it instead. If `opencode-mod@workflow-skills` is installed from the marketplace, the installer leaves the mod to it. `--doctor` reports which one is active.
 
 ## Slash commands
 
