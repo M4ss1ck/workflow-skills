@@ -2398,7 +2398,8 @@ rm -f "$conf_file"
 # Fallbacks: no parent env, and a parent the service does not know.
 out="$(STUB_SESSION=ses_noenv run_delegate "$oc" start --json --model t/m "no parent env")"
 td="$(taskdir_of "$(jq -r .task_id <<<"$out")")"
-run_delegate "$oc" wait "$(jq -r .task_id <<<"$out")" --poll-timeout 30 >/dev/null
+err="$(run_delegate "$oc" wait "$(jq -r .task_id <<<"$out")" --poll-timeout 30 2>&1 >/dev/null)"
+grep -q 'subagent notification' <<<"$err" && fail "opencode: standalone wait printed the linked notice: $err"
 jq -e '.link == "standalone" and .link_fallback_reason == "no_parent_env" and .parent_session_id == null' "$td/task.json" >/dev/null \
   || fail "opencode: no_parent_env fallback not recorded: $(cat "$td/task.json")"
 last_event "$td" link_fallback | grep -q '"reason":"no_parent_env"' || fail "opencode: no link_fallback event"
@@ -2417,8 +2418,14 @@ api_arg 'patch /api/session/ses_ghostchild ' || fail "opencode: standalone Task 
 : >"$stub_dir/opencode.args"
 : >"$stub_dir/opencode-api.args"
 out="$(TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent STUB_SESSION=ses_child \
-  run_delegate "$oc" run --json --model prov/mod-1 "linked task")"
+  run_delegate "$oc" run --json --model prov/mod-1 "linked task" 2>"$stub_dir/link-run.err")"
 link_task="$(jq -r .task_id <<<"$out")"
+[ "$(grep -c 'also delivered to the chat as a subagent notification' "$stub_dir/link-run.err")" -eq 1 ] \
+  || fail "opencode: linked run lacks one notification notice: $(cat "$stub_dir/link-run.err")"
+err="$(run_delegate "$oc" wait "$link_task" --poll-timeout 5 2>&1 >/dev/null)"
+grep -q "NOTE: $link_task is linked" <<<"$err" || fail "opencode: linked wait lacks the notice: $err"
+err="$(run_delegate "$oc" wait --any "$link_task" --poll-timeout 5 2>&1 >/dev/null)"
+grep -q "NOTE: $link_task is linked" <<<"$err" || fail "opencode: linked wait --any lacks the notice: $err"
 td="$(taskdir_of "$link_task")"
 jq -e '.link == "linked" and .parent_session_id == "ses_parent" and .session_id == "ses_child"' <<<"$out" >/dev/null \
   || fail "opencode: --json flat view lacks link fields: $out"

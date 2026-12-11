@@ -49,6 +49,11 @@ Exit codes: `0` finished · `1` verification failed · `2` usage/config or verif
 
 `verify TASK -- CMD ARGS...` execs the argv; `verify TASK "cmd | cmd"` runs a shell line when you need pipes or `&&`.
 
+## Result paths
+
+- **Standalone Tasks** (Claude Code, Codex, a shell, or an OpenCode chat whose Session could not be linked): the result arrives only through `wait`, `run` or `status`. Use `start` + `wait`.
+- **Linked Tasks** (`link: linked`, inside an OpenCode-hosted chat): OpenCode delivers the worker's report to the parent chat as a `<background-result kind="subagent">` message. That is the only path to act on: `start`, keep working, and on the message pass its Session id to `status`, `verify` and `decide` (a Session id addresses its Task). `run` and `wait` still work and print `NOTE: TASK is linked: its result is also delivered to the chat as a subagent notification` on stderr, so the supervisor ignores the duplicate.
+
 ## Machine-readable output
 
 Add `--json` to any operation. `status`/`wait`/`start`/`run` return the flat view:
