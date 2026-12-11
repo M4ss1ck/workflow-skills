@@ -1593,6 +1593,7 @@ do_wait_any() {
   [ "${#ids[@]}" -gt 0 ] || die "wait --any requires at least one task id"
   for id in "${ids[@]}"; do
     task_exists "$id" || die "unknown task: $id (see: delegate.sh list)"
+    linked_result_notice "$state_root/$id"
   done
   local end=$((SECONDS + poll_timeout))
   while :; do
@@ -1621,12 +1622,21 @@ do_wait_any() {
   exit 3
 }
 
+# A linked Task's result also reaches the chat as a native subagent
+# notification; say so once (stderr, so --json stays clean) so a supervisor
+# that blocked on run or wait ignores the duplicate report.
+linked_result_notice() {
+  task_linked "$1" || return 0
+  echo "NOTE: $(basename "$1") is linked: its result is also delivered to the chat as a subagent notification (background-result); ignore that duplicate." >&2
+}
+
 # Blocking until there is something worth reporting: the attempt ended, the
 # provider went quiet for longer than the stall threshold, or the stream carried
 # an error. A long poll is only safe because it stops early on trouble.
 do_wait() {
   [ "$wait_any" -eq 0 ] || do_wait_any
   require_task "${positionals[0]:-$wait_job}" || legacy_emit
+  linked_result_notice "$task_dir"
   local end=$((SECONDS + poll_timeout)) current adir idle
   while attempt_running "$task_dir"; do
     # Re-resolve every pass: a concurrent retry can move the Task to a new

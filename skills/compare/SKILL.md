@@ -46,7 +46,7 @@ Default to one shared plan. Let each candidate plan the work itself only when th
 
 ## 3. Supervise
 
-Run both at once. Never block on one: OpenCode candidates through `opencode-delegate start` and `wait --any`, native candidates as background subagents. Handle whichever reports first. A native unit gets a fresh subagent; a correction goes to the same one by message.
+Run both at once. Never block on one: OpenCode candidates through `opencode-delegate start` and `wait --any`, native candidates as background subagents. Handle whichever reports first. Inside a chat hosted by OpenCode (OpenChamber, TUI, web), an OpenCode candidate's Task is linked: start it with `start`, never loop on `wait --any`, and act on each candidate's `background-result` message as it arrives, resolving the Session id it carries to the Task (`opencode-delegate status SESSION_ID`). Native candidates and other hosts keep the flow above. A native unit gets a fresh subagent; a correction goes to the same one by message.
 
 - **Same packets.** Each unit's packet text comes from the brief, plus the absolute worktree path and the worker rules below, identical for both. Anything you tell only one candidate is a **correction** and counts against its budget.
 - **Corrections** come from that candidate's own failure, never from what the other one did. Budget: 2 per unit. Past it, the candidate is **blocked at unit N** and stops; the other continues. Never take over a candidate's unit.
