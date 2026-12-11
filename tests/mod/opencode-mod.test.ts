@@ -1,10 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
-import { finalReport, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
+import { finalReport, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
 
 // Stubs shared by the event tests: a Map-backed store, agent registration, a spawn that
 // answers with agentId and cwd, and a delegate.sh whose replies the test scripts.
-function setup(on, opts: { listCwd?: string; status?: object; start?: object; processThrows?: boolean; storeThrows?: boolean } = {}) {
+function setup(on, opts: { listCwd?: string; status?: object; start?: object; retry?: object; processThrows?: boolean; storeThrows?: boolean } = {}) {
   const saved = new Map()
   const runs: { argv: string[] }[] = []
   on('store.get', ($, e) => (opts.storeThrows ? { deny: 'store down' } : { value: saved.get(e.key) }))
@@ -22,6 +22,8 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; pr
     const op = e.argv[2]
     const body = op === 'start'
       ? (opts.start ?? { task_id: 'task_1', state: 'running', model: 'oc/cheap', elapsed_seconds: 0 })
+      : op === 'retry' || op === 'cancel'
+      ? (opts.retry ?? { task_id: 'task_1', state: op === 'cancel' ? 'cancelled' : 'running', model: 'oc/cheap', elapsed_seconds: 0 })
       : (opts.status ?? { task_id: 'task_1', state: 'running', model: 'oc/cheap', elapsed_seconds: 75, activity: 'edit src/a.ts' })
     return { value: { exitCode: 0, stdout: JSON.stringify(body), stderr: '' } }
   })
@@ -29,6 +31,7 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; pr
     yield { kind: 'text', index: 0, text: 'model' }
     return { turnId: e.turnId, index: e.index, answer: 'model', toolUses: [], stopReason: 'end_turn', usage: null }
   })
+  on('turn.complete', () => ({ text: '' }))
   on('tool.call', () => ({ result: 'ran' }))
   on('tool.check', () => ({ decision: 'allow' }))
   return { saved, runs }
@@ -144,4 +147,55 @@ test('pure helpers: row title and report fallbacks', async () => {
   expect(rowTitle({ elapsed_seconds: 3 })).toBe('opencode · 3s · working')
   const t = finalReport('researcher', { task_id: 't', state: 'failed', elapsed_seconds: 0 })
   expect(t.includes('(no report)') && t.includes('(none)') && t.includes('Session: unknown')).toBe(true)
+})
+
+const DONE = { task_id: 'task_1', session_id: 'ses_9', state: 'completed', model: 'oc/cheap', elapsed_seconds: 5, report: 'STATUS: done' }
+
+test('SendMessage to a finished subagent retries the same Task on the same Session', async ($, on) => {
+  const { runs, saved } = setup(on, { status: DONE })
+  await spawn($, 'workflow-skills:opencode-worker')
+  await step($, 'oc1')
+  expect((await step($, 'oc1')).stopReason).toBe('end_turn')
+  const msg = 'Also fix src/b.ts\nKeep the API unchanged.'
+  const r0 = await $.agent.spawn({ subagentType: 'workflow-skills:opencode-worker', prompt: msg, description: 'do it', resume: { agentId: 'oc1' } })
+  expect('deny' in r0).toBe(false)
+  const r = await step($, 'oc1')
+  const retry = runs.find(x => x.argv[2] === 'retry')!
+  expect(retry.argv.slice(2)).toEqual(['retry', 'task_1', '--json', '--reason', 'Also fix src/b.ts', '--', msg])
+  expect(runs.filter(x => x.argv[2] === 'start').length).toBe(1)
+  expect(r.stopReason).toBe('tool_use')
+  expect(r.toolUses[0].input.command.endsWith('wait task_1 --poll-timeout 50 --json')).toBe(true)
+  expect(saved.get('opencode-mod:oc1').pending).toBe(null)
+})
+
+test('SendMessage while the Attempt is still running is refused at agent.spawn', async ($, on) => {
+  const { runs } = setup(on)
+  await spawn($, 'workflow-skills:opencode-worker')
+  await step($, 'oc1')
+  const r = await $.agent.spawn({ subagentType: 'workflow-skills:opencode-worker', prompt: 'more', description: 'do it', resume: { agentId: 'oc1' } })
+  expect(r.deny.includes('still running') && r.deny.includes('stop the subagent')).toBe(true)
+  expect(runs.some(x => x.argv[2] === 'retry')).toBe(false)
+})
+
+test('an aborted turn cancels the Attempt and keeps the Task; a finished one cancels nothing', async ($, on) => {
+  const { runs } = setup(on)
+  await spawn($, 'workflow-skills:opencode-worker')
+  await step($, 'oc1')
+  await $.turn.complete({ agentId: 'oc1', isAborted: true, reason: 'aborted', answer: '', durationMs: 1, usage: null })
+  expect(runs.filter(x => x.argv[2] === 'cancel').map(x => x.argv.slice(2))).toEqual([['cancel', 'task_1', '--keep-task', '--json']])
+  await $.turn.complete({ agentId: 'oc1', isAborted: true, reason: 'aborted', answer: '', durationMs: 1, usage: null })
+  await $.turn.complete({ agentId: 'native1', isAborted: true, reason: 'aborted', answer: '', durationMs: 1, usage: null })
+  expect(runs.filter(x => x.argv[2] === 'cancel').length).toBe(1)
+})
+
+test('after a reload, stored state continues the same Task instead of starting a new one', async ($, on) => {
+  const { runs, saved } = setup(on)
+  saved.set('opencode-mod:oc9', { role: 'worker', cwd: '/work', prompt: 'p', taskId: 'task_1' })
+  const r = await step($, 'oc9')
+  expect(runs.map(x => x.argv[2])).toEqual(['status'])
+  expect(r.toolUses[0].input.command.endsWith('wait task_1 --poll-timeout 50 --json')).toBe(true)
+})
+
+test('retryArgs falls back to a default message', () => {
+  expect(retryArgs('t', '  ')).toEqual(['retry', 't', '--json', '--reason', 'Continue.', '--', 'Continue.'])
 })
