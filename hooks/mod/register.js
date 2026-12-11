@@ -12,6 +12,8 @@
 // step runs `retry TASK --json --reason <first line> -- <message>` on the same Session; a resume
 // while the Attempt still runs is denied. An aborted turn (stop) runs `cancel --keep-task`.
 // Records live in the store, so a reload continues the same Task.
+// Guards: plan mode refuses opencode-worker; an effective policy of off (or an unreadable one)
+// refuses both types, read from `delegate.sh config --json --cwd <spawn cwd>`.
 // delegate.sh stays the engine: Tasks, verification and decisions are unchanged.
 //
 // Failure isolation: every hook falls back to next(e) for anything that is not one of these
@@ -199,6 +201,34 @@ async function* modStep($, e, rec) {
   return yield* say(e, finalReport(rec.role, status))
 }
 
+export const POLICY_KEY = 'OPENCODE_SUBAGENT_DELEGATION_POLICY'
+
+export const PLAN_REFUSAL =
+  'Plan mode is on, and opencode-worker edits files. Use opencode-researcher for read-only work, or leave plan mode first.'
+
+export const POLICY_REFUSAL = source =>
+  `The delegation policy for this directory is off${source ? ` (set in ${source})` : ''}, so no work goes to OpenCode. ` +
+  'Do the task yourself, or change the policy with opencode-delegate policy.'
+
+/** Plan mode as the spawn event reports it (permissionMode, the mod name of hooks' permission_mode). */
+export function inPlanMode(e) {
+  return e.permissionMode === 'plan' || e.mode === 'plan'
+}
+
+/** Why a new spawn of a mod type must not start, or undefined. Unreadable policy refuses: off must hold. */
+async function spawnRefusal($, e, role) {
+  if (role === 'worker' && inPlanMode(e)) return PLAN_REFUSAL
+  let conf
+  try {
+    conf = await delegateJson($, ['config', '--json', ...(e.cwd ? ['--cwd', e.cwd] : [])])
+  } catch (err) {
+    return `The delegation policy could not be read, so nothing was started (${(err && err.message) || err}).`
+  }
+  const policy = conf && conf[POLICY_KEY]
+  if (policy && policy.value === 'off') return POLICY_REFUSAL(policy.source)
+  return undefined
+}
+
 export function register(on) {
   on('session.start', async ($, e, next) => {
     for (const spec of AGENT_SPECS) {
@@ -223,6 +253,10 @@ export function register(on) {
       return next(e)
     }
     const role = roleOfType(e.subagentType)
+    if (role !== undefined && !e.resume) {
+      const refusal = await spawnRefusal($, e, role)
+      if (refusal) return { deny: refusal }
+    }
     const spawned = await next(e)
     if (role === undefined || e.resume || !spawned || spawned.agentId === undefined) return spawned
     const rec = { role, cwd: e.cwd || null, prompt: e.prompt, taskId: null }
