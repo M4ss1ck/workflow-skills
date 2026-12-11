@@ -7,7 +7,9 @@
 //                then answers with a Bash row running that Task's `wait`;
 //   middle steps answer with one Bash row: `wait TASK --poll-timeout 50 --json`, so no
 //                request is silent for long; tool.call/tool.check allow exactly that command;
-//   last step    once the Attempt is no longer running, says the report and ends the turn.
+//   last step    once the Attempt is no longer running, hands the report back through one
+//                SubagentHandback call (Claude Code drops a subagent's closing text); a step
+//                after that (no such tool, or the call refused) answers the same report as text.
 // Lifecycle: a SendMessage resume (agent.spawn with e.resume) stores the message, and the next
 // step runs `retry TASK --json --reason <first line> -- <message>` on the same Session; a resume
 // while the Attempt still runs is denied. An aborted turn (stop) runs `cancel --keep-task`.
@@ -162,12 +164,33 @@ async function* say(e, text) {
   return { turnId: e.turnId, index: e.index, answer: text, toolUses: [], stopReason: 'end_turn', usage: null }
 }
 
-async function* bashRow(e, command, description) {
-  const input = { command, description, timeout: (POLL_SECONDS + 70) * 1000 }
-  yield { kind: 'tool', index: 0, id: newToolUseId(), name: 'Bash' }
+async function* toolRow(e, name, input) {
+  yield { kind: 'tool', index: 0, id: newToolUseId(), name }
   yield { kind: 'input', index: 0, json: JSON.stringify(input) }
   yield { kind: 'stop', stopReason: 'tool_use', usage: null }
-  return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ name: 'Bash', input }], stopReason: 'tool_use', usage: null }
+  return { turnId: e.turnId, index: e.index, answer: '', toolUses: [{ name, input }], stopReason: 'tool_use', usage: null }
+}
+
+function bashRow(e, command, description) {
+  return toolRow(e, 'Bash', { command, description, timeout: (POLL_SECONDS + 70) * 1000 })
+}
+
+export const HANDBACK_TOOL = 'SubagentHandback'
+
+/**
+ * Deliver a final report. Claude Code hands a subagent's report to its caller only through a
+ * SubagentHandback call, so the first delivery of an Attempt is that call. A step that still
+ * arrives after it (a Claude Code without the tool, or a refused call) gets the report as text,
+ * which older versions deliver; never a second call, so a re-prompt cannot loop.
+ */
+async function* deliver($, e, rec, report) {
+  if (rec && rec.handback == null) {
+    const next = { ...rec, handback: report }
+    ours.set(e.agentId, next)
+    await $.store.set(KEY(e.agentId), next).catch(() => {})
+    return yield* toolRow(e, HANDBACK_TOOL, { message: report })
+  }
+  return yield* say(e, report)
 }
 
 /** Run delegate.sh with --json; resolves to the parsed object or throws with the reason. */
@@ -235,7 +258,8 @@ function replyText(r) {
 
 /** The final report: in auto mode, a Haiku exact copy when it is one; otherwise the mod's own. */
 async function* handBack($, e, rec, report) {
-  if (!inAutoMode(e, rec) || report.length > HANDBACK_MAX) return yield* say(e, report)
+  if (rec && rec.handback != null) return yield* say(e, rec.handback)
+  if (!inAutoMode(e, rec) || report.length > HANDBACK_MAX) return yield* deliver($, e, rec, report)
   let copy
   try {
     copy = replyText(await $.model.complete({
@@ -245,16 +269,18 @@ async function* handBack($, e, rec, report) {
   } catch {
     copy = undefined
   }
-  return yield* say(e, copy === report ? copy : report)
+  return yield* deliver($, e, rec, copy === report ? copy : report)
 }
 
 async function* modStep($, e, rec) {
   const root = $.plugin.root
   const done = report => handBack($, e, rec, report)
+  // A step after the hand-back (no SubagentHandback tool, or the call refused): the same report as text.
+  if (rec.handback != null && rec.pending == null) return yield* say(e, rec.handback)
   if (rec.taskId && rec.pending != null) {
     // A SendMessage follow-up: the next Attempt of the same Task, on the same Session.
     const retried = await delegateJson($, retryArgs(rec.taskId, rec.pending))
-    rec = { ...rec, pending: null, done: false }
+    rec = { ...rec, pending: null, done: false, handback: null }
     await save($, e.agentId, rec)
     if (retried.state !== 'running') return yield* done(finalReport(rec.role, { task_id: rec.taskId, ...retried }))
     return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(retried))
@@ -276,7 +302,8 @@ async function* modStep($, e, rec) {
   }
   const status = await delegateJson($, ['status', rec.taskId, '--json'])
   if (status.state === 'running' && !(status.liveness && status.liveness.possibly_stalled)) return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(status))
-  await $.store.set(KEY(e.agentId), { ...rec, done: true })
+  rec = { ...rec, done: true }
+  await save($, e.agentId, rec)
   return yield* done(finalReport(rec.role, status))
 }
 
@@ -372,7 +399,7 @@ export function register(on) {
   on('session.start', async ($, e, next) => {
     await $.command.register({ name: SETUP_COMMAND, description: 'Check the workflow-skills OpenCode subagent setup' }).catch(() => {})
     for (const spec of AGENT_SPECS) {
-      await $.agent.register({ ...spec, model: 'haiku', omitClaudeMd: true, tools: ['Bash'] })
+      await $.agent.register({ ...spec, model: 'haiku', omitClaudeMd: true, tools: ['Bash', HANDBACK_TOOL] })
     }
     return next(e)
   }).catch(($, e, next) => next(e))
@@ -416,7 +443,8 @@ export function register(on) {
       rec = await recordOf($, e.agentId)
     } catch (err) {
       if (!ours.has(e.agentId)) return yield* next(e)
-      return yield* say(e, errorReport(ours.get(e.agentId).role, `the mod could not read its state (${err && err.message})`))
+      const known = ours.get(e.agentId)
+      return yield* deliver($, e, known, errorReport(known.role, `the mod could not read its state (${err && err.message})`))
     }
     if (rec === undefined) return yield* next(e)
     try {
@@ -424,11 +452,12 @@ export function register(on) {
     } catch (err) {
       // A failed or timed-out process call ends the turn: never another wait row.
       const live = ours.get(e.agentId) || rec
-      return yield* say(e, errorReport(rec.role, String((err && err.message) || err), live.taskId || rec.taskId, err && err.exitCode))
+      return yield* deliver($, e, live, errorReport(rec.role, String((err && err.message) || err), live.taskId || rec.taskId, err && err.exitCode))
     }
   }).catch(async function* ($, e, next) {
     if (e.agentId === undefined || !ours.has(e.agentId)) return yield* next(e)
-    return yield* say(e, errorReport(ours.get(e.agentId).role, `the mod failed (${next.error ? next.error.kind : 'unknown'})`))
+    const known = ours.get(e.agentId)
+    return yield* deliver($, e, known, errorReport(known.role, `the mod failed (${next.error ? next.error.kind : 'unknown'})`))
   })
 
   // Stopping the subagent cancels the running Attempt and keeps the Task for the supervisor.
@@ -448,7 +477,8 @@ export function register(on) {
     const rec = await recordOf($, e.agentId)
     if (rec === undefined) return next(e)
     if (e.tool === 'Bash' && rec.taskId && e.command === waitCommand($.plugin.root, rec.taskId)) return next(e)
-    return { deny: 'An opencode subagent runs only its own opencode-delegate wait.' }
+    if (e.tool === HANDBACK_TOOL && rec.handback != null) return next(e)
+    return { deny: 'An opencode subagent runs only its own opencode-delegate wait and the hand-back of its report.' }
   }).catch(($, e, next) => (e.agentId !== undefined && ours.has(e.agentId) ? { deny: 'The workflow-skills mod failed; nothing was run.' } : next(e)))
 
   on('tool.check', { tool: 'Bash' }, async ($, e, next) => {

@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { HANDBACK_MAX, MIN_CLAUDE, compareVersions, errorReport, finalReport, setupReport, outcomeLines, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
+import { HANDBACK_MAX, HANDBACK_TOOL, MIN_CLAUDE, compareVersions, errorReport, finalReport, setupReport, outcomeLines, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
 
 // Stubs shared by the event tests: a Map-backed store, agent registration, a spawn that
 // answers with agentId and cwd, and a delegate.sh whose replies the test scripts.
@@ -13,7 +13,11 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
     saved.set(e.key, e.value)
     return { value: undefined }
   })
-  on('agent.register', () => ({ value: undefined }))
+  const registered: any[] = []
+  on('agent.register', ($, e) => {
+    registered.push(e)
+    return { value: undefined }
+  })
   on('session.start', () => ({ cwd: '/work' }))
   on('agent.spawn', ($, e) => ({ model: 'claude-haiku', agentId: e.description === 'native' ? 'native1' : 'oc1' }))
   on('agent.list', () => ({ value: opts.listCwd ? [{ id: 'oc1', type: 'workflow-skills:opencode-worker', cwd: opts.listCwd }] : [] }))
@@ -42,7 +46,7 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
   on('turn.complete', () => ({ text: '' }))
   on('tool.call', () => ({ result: 'ran' }))
   on('tool.check', () => ({ decision: 'allow' }))
-  return { saved, runs, configs }
+  return { saved, runs, configs, registered }
 }
 
 async function step($, agentId?: string) {
@@ -50,6 +54,14 @@ async function step($, agentId?: string) {
   let s = await stream.next()
   while (s.done !== true) s = await stream.next()
   return s.value
+}
+
+/** The report of a final step: exactly one SubagentHandback call, and nothing said as text. */
+function handed(r) {
+  expect(r.stopReason).toBe('tool_use')
+  expect(r.answer).toBe('')
+  expect(r.toolUses.map(t => t.name)).toEqual([HANDBACK_TOOL])
+  return r.toolUses[0].input.message
 }
 
 async function spawn($, subagentType: string, description = 'do it', cwd = '/work', extra: object = {}) {
@@ -114,8 +126,8 @@ test('when the Attempt is no longer running the final answer carries the full re
   await spawn($, 'workflow-skills:opencode-worker')
   await step($, 'oc1')
   const r = await step($, 'oc1')
-  expect(r.stopReason).toBe('end_turn')
-  const text = r.answer
+  expect(r.stopReason).toBe('tool_use')
+  const text = handed(r)
   expect(text.split('\n')[0]).toBe('[opencode-worker] completed · worker=done · oc/cheap · 42s')
   for (const part of ['Fixed it.', '- src/a.ts', 'Task: task_1', 'Session: ses_9', 'Recommended action: verify', 'opencode-delegate verify task_1', 'opencode-delegate decide task_1']) {
     expect(text.includes(part)).toBe(true)
@@ -137,9 +149,9 @@ test('a throwing process call ends the mod subagent with an error report', async
   setup(on, { processThrows: true })
   await spawn($, 'workflow-skills:opencode-worker')
   const r = await step($, 'oc1')
-  expect(r.stopReason).toBe('end_turn')
-  expect(r.answer.startsWith('[opencode-worker] error · ')).toBe(true)
-  expect(r.answer.includes('No Task was started.')).toBe(true)
+  expect(r.stopReason).toBe('tool_use')
+  expect(handed(r).startsWith('[opencode-worker] error · ')).toBe(true)
+  expect(handed(r).includes('No Task was started.')).toBe(true)
 })
 
 test('a throwing store call falls back for other agents and ends a mod subagent with an error report', async ($, on) => {
@@ -148,7 +160,7 @@ test('a throwing store call falls back for other agents and ends a mod subagent 
   expect((await step($, 'native1')).answer).toBe('model')
   expect(await $.tool.call({ tool: 'Bash', command: 'ls', agentId: 'native1' })).toEqual({ result: 'ran' })
   const r = await step($, 'oc1')
-  expect(r.answer.startsWith('[opencode-worker] error · ')).toBe(true)
+  expect(handed(r).startsWith('[opencode-worker] error · ')).toBe(true)
 })
 
 test('pure helpers: row title and report fallbacks', async () => {
@@ -163,7 +175,7 @@ test('SendMessage to a finished subagent retries the same Task on the same Sessi
   const { runs, saved } = setup(on, { status: DONE })
   await spawn($, 'workflow-skills:opencode-worker')
   await step($, 'oc1')
-  expect((await step($, 'oc1')).stopReason).toBe('end_turn')
+  expect(handed(await step($, 'oc1')).startsWith('[opencode-worker] completed')).toBe(true)
   const msg = 'Also fix src/b.ts\nKeep the API unchanged.'
   const r0 = await $.agent.spawn({ subagentType: 'workflow-skills:opencode-worker', prompt: msg, description: 'do it', resume: { agentId: 'oc1' } })
   expect('deny' in r0).toBe(false)
@@ -256,31 +268,30 @@ test('exit 127 from start ends the subagent with the doctor fix and no wait row'
   setup(on, { fail: { op: 'start', exitCode: 127, stderr: 'opencode: command not found' } })
   await spawn($, 'workflow-skills:opencode-worker')
   const r = await step($, 'oc1')
-  expect(r.stopReason).toBe('end_turn')
-  expect(r.answer.includes('No Task was started.')).toBe(true)
-  expect(r.answer.includes('Outcome: missing or unsupported OpenCode CLI (exit 127).')).toBe(true)
-  expect(r.answer.includes('install.sh --doctor')).toBe(true)
+  expect(r.stopReason).toBe('tool_use')
+  expect(handed(r).includes('No Task was started.')).toBe(true)
+  expect(handed(r).includes('Outcome: missing or unsupported OpenCode CLI (exit 127).')).toBe(true)
+  expect(handed(r).includes('install.sh --doctor')).toBe(true)
 })
 
 test('exit 2 from status ends the subagent naming the Task and the config check', async ($, on) => {
   const { saved } = setup(on, { fail: { op: 'status', exitCode: 2 } })
   saved.set('opencode-mod:oc9', { role: 'worker', cwd: '/work', prompt: 'p', taskId: 'task_1' })
   const r = await step($, 'oc9')
-  expect(r.stopReason).toBe('end_turn')
-  expect(r.answer.includes('Task: task_1')).toBe(true)
-  expect(r.answer.includes('Outcome: usage or configuration error (exit 2).')).toBe(true)
-  expect(r.answer.includes('opencode-delegate config --json')).toBe(true)
+  expect(r.stopReason).toBe('tool_use')
+  expect(handed(r).includes('Task: task_1')).toBe(true)
+  expect(handed(r).includes('Outcome: usage or configuration error (exit 2).')).toBe(true)
+  expect(handed(r).includes('opencode-delegate config --json')).toBe(true)
 })
 
 test('a failing process call after the Task started names the Task and never waits again', async ($, on) => {
   const { saved } = setup(on, { processThrows: true })
   saved.set('opencode-mod:oc9', { role: 'researcher', cwd: '/work', prompt: 'p', taskId: 'task_7' })
   const r = await step($, 'oc9')
-  expect(r.stopReason).toBe('end_turn')
-  expect(r.toolUses).toEqual([])
-  expect(r.answer.startsWith('[opencode-researcher] error · ')).toBe(true)
-  expect(r.answer.includes('Task: task_7')).toBe(true)
-  expect(r.answer.includes('opencode-delegate recover')).toBe(true)
+  expect(r.stopReason).toBe('tool_use')
+  expect(handed(r).startsWith('[opencode-researcher] error · ')).toBe(true)
+  expect(handed(r).includes('Task: task_7')).toBe(true)
+  expect(handed(r).includes('opencode-delegate recover')).toBe(true)
 })
 
 for (const [code, outcome, next] of [
@@ -293,10 +304,10 @@ for (const [code, outcome, next] of [
     await spawn($, 'workflow-skills:opencode-worker')
     await step($, 'oc1')
     const r = await step($, 'oc1')
-    expect(r.stopReason).toBe('end_turn')
-    expect(r.answer.includes(`Outcome: ${outcome}`)).toBe(true)
-    expect(r.answer.includes(next)).toBe(true)
-    expect(r.answer.includes('Task: task_1')).toBe(true)
+    expect(r.stopReason).toBe('tool_use')
+    expect(handed(r).includes(`Outcome: ${outcome}`)).toBe(true)
+    expect(handed(r).includes(next)).toBe(true)
+    expect(handed(r).includes('Task: task_1')).toBe(true)
   })
 }
 
@@ -305,9 +316,9 @@ test('a stalled running Attempt (exit 5) ends the subagent instead of waiting fo
   await spawn($, 'workflow-skills:opencode-worker')
   await step($, 'oc1')
   const r = await step($, 'oc1')
-  expect(r.stopReason).toBe('end_turn')
-  expect(r.answer.includes('Outcome: the Attempt is still running but stalled (exit 5).')).toBe(true)
-  expect(r.answer.includes('cancel task_1 --keep-task')).toBe(true)
+  expect(r.stopReason).toBe('tool_use')
+  expect(handed(r).includes('Outcome: the Attempt is still running but stalled (exit 5).')).toBe(true)
+  expect(handed(r).includes('cancel task_1 --keep-task')).toBe(true)
 })
 
 test('a no_report result names recover --reports-only and retry', () => {
@@ -344,8 +355,8 @@ test('auto mode: an exact Haiku copy is accepted as the report', async ($, on) =
   const r = await finalStep($, on, 'auto')
   expect(calls.length).toBe(1)
   expect(calls[0].model).toBe('haiku')
-  expect(r.answer).toBe(finalReport('worker', FINISHED))
-  expect(r.stopReason).toBe('end_turn')
+  expect(handed(r)).toBe(finalReport('worker', FINISHED))
+  expect(r.stopReason).toBe('tool_use')
 })
 
 for (const [why, reply] of [['an altered copy', (p: string) => ({ text: p + ' ' })], ['a failed call', () => new Error('down')]] as const) {
@@ -353,7 +364,7 @@ for (const [why, reply] of [['an altered copy', (p: string) => ({ text: p + ' ' 
     const calls = modelStub(on, reply as any)
     const r = await finalStep($, on, 'auto')
     expect(calls.length).toBe(1)
-    expect(r.answer).toBe(finalReport('worker', FINISHED))
+    expect(handed(r)).toBe(finalReport('worker', FINISHED))
   })
 }
 
@@ -362,7 +373,7 @@ test('auto mode: a report over the limit is handed back without a model call', a
   const big = { ...FINISHED, report: 'x'.repeat(HANDBACK_MAX + 1) }
   const r = await finalStep($, on, 'auto', big)
   expect(calls.length).toBe(0)
-  expect(r.answer).toBe(finalReport('worker', big))
+  expect(handed(r)).toBe(finalReport('worker', big))
 })
 
 for (const mode of [undefined, 'default', 'acceptEdits', 'bypassPermissions']) {
@@ -370,7 +381,7 @@ for (const mode of [undefined, 'default', 'acceptEdits', 'bypassPermissions']) {
     const calls = modelStub(on, p => ({ text: p }))
     const r = await finalStep($, on, mode)
     expect(calls.length).toBe(0)
-    expect(r.answer).toBe(finalReport('worker', FINISHED))
+    expect(handed(r)).toBe(finalReport('worker', FINISHED))
   })
 }
 
@@ -426,4 +437,50 @@ test('/opencode-setup is registered and runs the checks through process.run', as
   expect(r.text.includes('mod loaded')).toBe(true)
   expect(r.text.includes('opencode-delegate at /bin/opencode-delegate')).toBe(true)
   expect(argvs.some(a => a[2] === 'config' && a.includes('/work'))).toBe(true)
+})
+
+test('both types may call SubagentHandback, and only after the mod handed back its report', async ($, on) => {
+  const { registered } = setup(on, { status: DONE })
+  await spawn($, 'workflow-skills:opencode-worker')
+  expect(registered.length).toBeGreaterThan(1)
+  for (const spec of registered) expect(spec.tools).toEqual(['Bash', HANDBACK_TOOL])
+  const report = { tool: HANDBACK_TOOL, message: 'x', agentId: 'oc1' }
+  expect('deny' in (await $.tool.call(report))).toBe(true)
+  await step($, 'oc1')
+  const message = handed(await step($, 'oc1'))
+  expect(await $.tool.call({ ...report, message })).toEqual({ result: 'ran' })
+})
+
+test('a step after the hand-back answers the same report as text: no wait, no status, no Attempt', async ($, on) => {
+  const { runs } = setup(on, { status: DONE })
+  await spawn($, 'workflow-skills:opencode-worker')
+  await step($, 'oc1')
+  const message = handed(await step($, 'oc1'))
+  const before = runs.length
+  for (let i = 0; i < 3; i++) {
+    const r = await step($, 'oc1')
+    expect(r.stopReason).toBe('end_turn')
+    expect(r.toolUses).toEqual([])
+    expect(r.answer).toBe(message)
+  }
+  expect(runs.length).toBe(before)
+})
+
+test('after SendMessage the next Attempt hands back its own report again', async ($, on) => {
+  const { saved } = setup(on, { status: DONE, retry: { ...DONE, report: 'STATUS: done again' } })
+  await spawn($, 'workflow-skills:opencode-worker')
+  await step($, 'oc1')
+  handed(await step($, 'oc1'))
+  await $.agent.spawn({ subagentType: 'workflow-skills:opencode-worker', prompt: 'more', description: 'do it', resume: { agentId: 'oc1' } })
+  const message = handed(await step($, 'oc1'))
+  expect(message.includes('STATUS: done again')).toBe(true)
+  expect(saved.get('opencode-mod:oc1').handback).toBe(message)
+})
+
+test('an error report is handed back once, then repeated as text', async ($, on) => {
+  setup(on, { fail: { op: 'start', exitCode: 127, stderr: 'opencode: not found' } })
+  await spawn($, 'workflow-skills:opencode-worker')
+  const message = handed(await step($, 'oc1'))
+  expect(message.includes('No Task was started.')).toBe(true)
+  expect((await step($, 'oc1')).answer).toBe(message)
 })

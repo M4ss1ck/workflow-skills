@@ -25,6 +25,6 @@ In auto mode only, the final report goes through one call to Haiku told to copy 
 3. **Background completion notice**: started in the background, the subagent's completion notice arrives when the Attempt ends.
 4. **`SendMessage`**: a follow-up after it finished starts a retry on the same Task and Session; while it still runs, the follow-up is refused with the wait-or-stop reason.
 5. **Stop**: stopping the subagent cancels the Attempt and keeps the Task (`opencode-delegate show TASK`).
-6. **Report**: the last message carries the status line, report, changed files, Task id, Session id and recommended action. In auto mode it is unchanged from the other modes.
+6. **Report**: the Agent result is the report on the first call, with no "ended without delivering a report" notice and no `SendMessage` needed (the mod hands it back through `SubagentHandback`, #49); it carries the status line, report, changed files, Task id, Session id and recommended action. In auto mode it is unchanged from the other modes.
 
 Record the Claude Code version and surface for each pass; raise `MIN_CLAUDE` only after a full pass on the new version.
