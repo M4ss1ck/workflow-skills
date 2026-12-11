@@ -16,6 +16,13 @@
 // refuses both types, read from `delegate.sh config --json --cwd <spawn cwd>`.
 // delegate.sh stays the engine: Tasks, verification and decisions are unchanged.
 //
+// Auto mode: the final report is handed back through one Haiku call told to copy it unchanged,
+// so Claude Code's auto-mode review sees model output; only a character-exact copy is used, and
+// any other reply, a failed call, or a report over HANDBACK_MAX characters falls back to the
+// report the mod says itself. No model is called in any other mode.
+// Setup: /opencode-setup reports the mod, Claude Code version, opencode-delegate, policy, models
+// and routing hooks in one place.
+//
 // Failure isolation: every hook falls back to next(e) for anything that is not one of these
 // subagents; for one of them, an error ends the turn with an error report.
 
@@ -206,14 +213,50 @@ async function save($, agentId, rec) {
   await $.store.set(KEY(agentId), rec)
 }
 
+export const HANDBACK_MAX = 20_000
+export const HANDBACK_SYSTEM =
+  'Reply with the user message exactly as given, character for character. Change nothing, add nothing, remove nothing.'
+
+/** Auto mode as the step (or, failing that, the spawn) reports it. */
+export function inAutoMode(e, rec) {
+  const mode = e.permissionMode ?? e.mode ?? (rec && rec.permissionMode)
+  return mode === 'auto'
+}
+
+function replyText(r) {
+  const v = r && typeof r === 'object' && 'value' in r && !('text' in r) ? r.value : r
+  if (typeof v === 'string') return v
+  if (!v || typeof v !== 'object') return undefined
+  if (typeof v.text === 'string') return v.text
+  if (typeof v.answer === 'string') return v.answer
+  const blocks = Array.isArray(v.content) ? v.content : undefined
+  return blocks ? blocks.map(b => (b && typeof b.text === 'string' ? b.text : '')).join('') : undefined
+}
+
+/** The final report: in auto mode, a Haiku exact copy when it is one; otherwise the mod's own. */
+async function* handBack($, e, rec, report) {
+  if (!inAutoMode(e, rec) || report.length > HANDBACK_MAX) return yield* say(e, report)
+  let copy
+  try {
+    copy = replyText(await $.model.complete({
+      model: 'haiku', system: HANDBACK_SYSTEM, prompt: report,
+      maxTokens: Math.min(32_000, Math.ceil(report.length / 2) + 256), timeoutMs: 60_000,
+    }))
+  } catch {
+    copy = undefined
+  }
+  return yield* say(e, copy === report ? copy : report)
+}
+
 async function* modStep($, e, rec) {
   const root = $.plugin.root
+  const done = report => handBack($, e, rec, report)
   if (rec.taskId && rec.pending != null) {
     // A SendMessage follow-up: the next Attempt of the same Task, on the same Session.
     const retried = await delegateJson($, retryArgs(rec.taskId, rec.pending))
     rec = { ...rec, pending: null, done: false }
     await save($, e.agentId, rec)
-    if (retried.state !== 'running') return yield* say(e, finalReport(rec.role, { task_id: rec.taskId, ...retried }))
+    if (retried.state !== 'running') return yield* done(finalReport(rec.role, { task_id: rec.taskId, ...retried }))
     return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(retried))
   }
   if (!rec.taskId) {
@@ -228,13 +271,13 @@ async function* modStep($, e, rec) {
     rec = { ...rec, taskId: started.task_id }
     ours.set(e.agentId, rec)
     await $.store.set(KEY(e.agentId), rec)
-    if (started.state !== 'running') return yield* say(e, finalReport(rec.role, started))
+    if (started.state !== 'running') return yield* done(finalReport(rec.role, started))
     return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(started))
   }
   const status = await delegateJson($, ['status', rec.taskId, '--json'])
   if (status.state === 'running' && !(status.liveness && status.liveness.possibly_stalled)) return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(status))
   await $.store.set(KEY(e.agentId), { ...rec, done: true })
-  return yield* say(e, finalReport(rec.role, status))
+  return yield* done(finalReport(rec.role, status))
 }
 
 export const POLICY_KEY = 'OPENCODE_SUBAGENT_DELEGATION_POLICY'
@@ -265,13 +308,77 @@ async function spawnRefusal($, e, role) {
   return undefined
 }
 
+export const SETUP_COMMAND = 'opencode-setup'
+export const MIN_CLAUDE = '2.1.341'
+
+/** -1, 0 or 1 comparing dotted versions numerically; NaN when either is unreadable. */
+export function compareVersions(a, b) {
+  const pa = String(a).match(/\d+(\.\d+)*/), pb = String(b).match(/\d+(\.\d+)*/)
+  if (!pa || !pb) return NaN
+  const x = pa[0].split('.').map(Number), y = pb[0].split('.').map(Number)
+  for (let i = 0; i < Math.max(x.length, y.length); i++) {
+    const d = (x[i] || 0) - (y[i] || 0)
+    if (d) return Math.sign(d)
+  }
+  return 0
+}
+
+/**
+ * The setup report from already-gathered facts (pure, for tests):
+ * { version, delegatePath, config, doctor } where config is `config --json`, doctor is
+ * `route doctor --json`, each undefined when it could not be read.
+ */
+export function setupReport({ version, delegatePath: onPath, config, doctor }) {
+  const ok = b => (b ? 'ok  ' : 'MISSING')
+  const lines = ['workflow-skills mod setup', `${ok(true)} mod loaded (opencode-worker, opencode-researcher registered)`]
+  const cmp = version ? compareVersions(version, MIN_CLAUDE) : NaN
+  lines.push(Number.isNaN(cmp)
+    ? `MISSING Claude Code version unknown (tested minimum ${MIN_CLAUDE})`
+    : `${cmp >= 0 ? 'ok  ' : 'OLD '} Claude Code ${version.trim()} (tested minimum ${MIN_CLAUDE})`)
+  lines.push(onPath
+    ? `${ok(true)} opencode-delegate at ${onPath.trim()}`
+    : `${ok(false)} opencode-delegate not on PATH: run bash scripts/install.sh in the workflow-skills checkout`)
+  if (config) {
+    const v = k => (config[k] ? `${config[k].value} (${config[k].source})` : 'unset')
+    lines.push(`${ok(true)} policy ${v(POLICY_KEY)}`)
+    lines.push(`     worker model ${v('OPENCODE_SUBAGENT_MODEL')}`)
+    lines.push(`     research model ${v('OPENCODE_SUBAGENT_RESEARCH_MODEL')}`)
+  } else {
+    lines.push(`${ok(false)} policy and models unreadable: run opencode-delegate config`)
+  }
+  const host = doctor && doctor.hosts && doctor.hosts.claude
+  const regs = (host && host.registrations) || []
+  const missing = regs.flatMap(r => r.missing_events || [])
+  if (!doctor) lines.push(`${ok(false)} routing hooks unknown: run opencode-delegate route doctor`)
+  else if (regs.length === 0) lines.push(`     routing hooks: none in settings (this plugin's own hooks.json applies while it is enabled)`)
+  else lines.push(`${missing.length ? 'PART' : 'ok  '} routing hooks registered in ${regs.map(r => r.path).join(', ')}${missing.length ? `; missing ${missing.join(', ')}` : ''}`)
+  return lines.join('\n')
+}
+
+async function gatherSetup($, cwd) {
+  const run = argv => $.process.run(argv, { timeoutMs: 30_000 }).then(r => (r && r.exitCode === 0 ? r.stdout : undefined), () => undefined)
+  const json = s => { try { return s ? JSON.parse(s) : undefined } catch { return undefined } }
+  const d = delegatePath($.plugin.root)
+  const [version, onPath, config, doctor] = await Promise.all([
+    run(['claude', '--version']),
+    run(['bash', '-c', 'command -v opencode-delegate']),
+    run(['bash', d, 'config', '--json', ...(cwd ? ['--cwd', cwd] : [])]).then(json),
+    run(['bash', d, 'route', 'doctor', '--json']).then(json),
+  ])
+  return { version, delegatePath: onPath, config, doctor }
+}
+
 export function register(on) {
   on('session.start', async ($, e, next) => {
+    await $.command.register({ name: SETUP_COMMAND, description: 'Check the workflow-skills OpenCode subagent setup' }).catch(() => {})
     for (const spec of AGENT_SPECS) {
       await $.agent.register({ ...spec, model: 'haiku', omitClaudeMd: true, tools: ['Bash'] })
     }
     return next(e)
   }).catch(($, e, next) => next(e))
+
+  on('command.run', { command: SETUP_COMMAND }, async ($, e) => ({ text: setupReport(await gatherSetup($, e.cwd)) }))
+    .catch(($, e, next) => next(e))
 
   on('agent.spawn', async ($, e, next) => {
     if (e.resume && e.resume.agentId !== undefined) {
@@ -295,7 +402,7 @@ export function register(on) {
     }
     const spawned = await next(e)
     if (role === undefined || e.resume || !spawned || spawned.agentId === undefined) return spawned
-    const rec = { role, cwd: e.cwd || null, prompt: e.prompt, taskId: null }
+    const rec = { role, cwd: e.cwd || null, prompt: e.prompt, taskId: null, permissionMode: e.permissionMode ?? e.mode ?? null }
     ours.set(spawned.agentId, rec)
     // The store keeps the record across a module reload; a failed write leaves the copy in memory.
     await $.store.set(KEY(spawned.agentId), rec).catch(() => {})

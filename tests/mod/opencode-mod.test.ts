@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { errorReport, finalReport, outcomeLines, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
+import { HANDBACK_MAX, MIN_CLAUDE, compareVersions, errorReport, finalReport, setupReport, outcomeLines, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
 
 // Stubs shared by the event tests: a Map-backed store, agent registration, a spawn that
 // answers with agentId and cwd, and a delegate.sh whose replies the test scripts.
@@ -317,4 +317,113 @@ test('a no_report result names recover --reports-only and retry', () => {
   expect(lines[1].includes('retry task_1')).toBe(true)
   expect(outcomeLines({ task_id: 'task_1', state: 'completed', exit_code: 0, report: 'ok', outcome: { worker: 'done' } })).toEqual([])
   expect(errorReport('worker', 'x', undefined, 1)).toBe('[opencode-worker] error · x\nNo Task was started.')
+})
+
+// Auto-mode hand-back (#35): a done status so the second step is the final report.
+const FINISHED = { task_id: 'task_1', state: 'succeeded', exit_code: 0, model: 'm', elapsed_seconds: 9, report: 'All fixed.' }
+
+function modelStub(on, reply: (prompt: string) => unknown) {
+  const calls: any[] = []
+  on('model.complete', ($, e) => {
+    calls.push(e)
+    const r = reply(e.prompt)
+    return r instanceof Error ? { deny: r.message } : { value: r }
+  })
+  return calls
+}
+
+async function finalStep($, on, mode: string | undefined, status: object = FINISHED) {
+  setup(on, { status })
+  await spawn($, 'workflow-skills:opencode-worker', 'do it', '/work', mode ? { permissionMode: mode } : {})
+  await step($, 'oc1')
+  return step($, 'oc1')
+}
+
+test('auto mode: an exact Haiku copy is accepted as the report', async ($, on) => {
+  const calls = modelStub(on, p => ({ text: p }))
+  const r = await finalStep($, on, 'auto')
+  expect(calls.length).toBe(1)
+  expect(calls[0].model).toBe('haiku')
+  expect(r.answer).toBe(finalReport('worker', FINISHED))
+  expect(r.stopReason).toBe('end_turn')
+})
+
+for (const [why, reply] of [['an altered copy', (p: string) => ({ text: p + ' ' })], ['a failed call', () => new Error('down')]] as const) {
+  test(`auto mode: ${why} falls back to the mod's own report`, async ($, on) => {
+    const calls = modelStub(on, reply as any)
+    const r = await finalStep($, on, 'auto')
+    expect(calls.length).toBe(1)
+    expect(r.answer).toBe(finalReport('worker', FINISHED))
+  })
+}
+
+test('auto mode: a report over the limit is handed back without a model call', async ($, on) => {
+  const calls = modelStub(on, p => ({ text: p }))
+  const big = { ...FINISHED, report: 'x'.repeat(HANDBACK_MAX + 1) }
+  const r = await finalStep($, on, 'auto', big)
+  expect(calls.length).toBe(0)
+  expect(r.answer).toBe(finalReport('worker', big))
+})
+
+for (const mode of [undefined, 'default', 'acceptEdits', 'bypassPermissions']) {
+  test(`mode ${mode ?? 'unset'}: no model is called`, async ($, on) => {
+    const calls = modelStub(on, p => ({ text: p }))
+    const r = await finalStep($, on, mode)
+    expect(calls.length).toBe(0)
+    expect(r.answer).toBe(finalReport('worker', FINISHED))
+  })
+}
+
+test('versions compare numerically', () => {
+  expect(compareVersions('2.1.341 (Claude Code)', '2.1.341')).toBe(0)
+  expect(compareVersions('2.1.40', '2.1.341')).toBe(-1)
+  expect(compareVersions('2.2.0', '2.1.341')).toBe(1)
+  expect(Number.isNaN(compareVersions('', '2.1.341'))).toBe(true)
+})
+
+test('setup report: every prerequisite present', () => {
+  const out = setupReport({
+    version: `${MIN_CLAUDE} (Claude Code)`,
+    delegatePath: '/home/u/.local/bin/opencode-delegate\n',
+    config: { OPENCODE_SUBAGENT_DELEGATION_POLICY: { value: 'auto', source: 'default' }, OPENCODE_SUBAGENT_MODEL: { value: 'oc/cheap', source: 'conf' }, OPENCODE_SUBAGENT_RESEARCH_MODEL: { value: 'oc/r', source: 'conf' } },
+    doctor: { hosts: { claude: { registrations: [{ path: '/home/u/.claude/settings.json', missing_events: [] }] } } },
+  })
+  expect(out.includes('MISSING')).toBe(false)
+  expect(out.includes('mod loaded')).toBe(true)
+  expect(out.includes(`Claude Code ${MIN_CLAUDE}`)).toBe(true)
+  expect(out.includes('opencode-delegate at /home/u/.local/bin/opencode-delegate')).toBe(true)
+  expect(out.includes('policy auto (default)')).toBe(true)
+  expect(out.includes('worker model oc/cheap')).toBe(true)
+  expect(out.includes('research model oc/r')).toBe(true)
+  expect(out.includes('routing hooks registered in /home/u/.claude/settings.json')).toBe(true)
+})
+
+test('setup report: missing prerequisites are named with a fix', () => {
+  const out = setupReport({ version: '2.0.1', delegatePath: undefined, config: undefined, doctor: undefined })
+  expect(out.includes('OLD  Claude Code 2.0.1')).toBe(true)
+  expect(out.includes('opencode-delegate not on PATH: run bash scripts/install.sh')).toBe(true)
+  expect(out.includes('policy and models unreadable')).toBe(true)
+  expect(out.includes('routing hooks unknown')).toBe(true)
+  const partial = setupReport({ version: undefined, delegatePath: 'x', config: {}, doctor: { hosts: { claude: { registrations: [{ path: 's.json', missing_events: ['PostToolUse'] }] } } } })
+  expect(partial.includes('Claude Code version unknown')).toBe(true)
+  expect(partial.includes('missing PostToolUse')).toBe(true)
+})
+
+test('/opencode-setup is registered and runs the checks through process.run', async ($, on) => {
+  const registered: string[] = []
+  const argvs: string[][] = []
+  on('command.register', ($, e) => { registered.push(e.name); return { value: undefined } })
+  on('agent.register', () => ({ value: undefined }))
+  on('session.start', () => ({ cwd: '/work' }))
+  on('process.run', ($, e) => {
+    argvs.push(e.argv)
+    const out = e.argv[0] === 'claude' ? `${MIN_CLAUDE} (Claude Code)` : e.argv[2] === 'config' ? '{}' : e.argv[2] === 'route' ? '{"hosts":{}}' : '/bin/opencode-delegate'
+    return { value: { exitCode: 0, stdout: out, stderr: '' } }
+  })
+  await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
+  expect(registered).toEqual(['opencode-setup'])
+  const r = await $.command.run({ command: 'opencode-setup', args: '', cwd: '/work' })
+  expect(r.text.includes('mod loaded')).toBe(true)
+  expect(r.text.includes('opencode-delegate at /bin/opencode-delegate')).toBe(true)
+  expect(argvs.some(a => a[2] === 'config' && a.includes('/work'))).toBe(true)
 })
