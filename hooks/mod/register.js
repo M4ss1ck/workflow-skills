@@ -99,15 +99,48 @@ export function finalReport(role, s) {
     `Task: ${s.task_id}`,
     `Session: ${s.session_id || 'unknown'}`,
     `Recommended action: ${s.recommended_action || 'inspect'}`,
+    ...outcomeLines(s),
     '',
     `This is the worker's claim. Verify it (opencode-delegate verify ${s.task_id} -- <cmd>), then decide (opencode-delegate decide ${s.task_id} accept|retry|reject|take_over --reason ...).`,
   ].join('\n')
 }
 
-export function errorReport(role, what, taskId) {
+const DOCTOR = 'opencode-delegate needs OpenCode 2.x on PATH. Diagnose the install: bash scripts/install.sh --doctor (in the workflow-skills checkout), then spawn the subagent again.'
+
+/** Outcome and recovery for an exit code of delegate.sh or of the Attempt; undefined for success or unknown codes. */
+export function recovery(code, taskId) {
+  const t = taskId || 'TASK'
+  switch (Number(code)) {
+    case 127: return ['missing or unsupported OpenCode CLI', DOCTOR]
+    case 124: return ['the Attempt hit its timeout', `inspect the diff (opencode-delegate show ${t}), then opencode-delegate retry ${t} --reason ... or decide ${t} take_over --reason ...`]
+    case 5: return ['the Attempt is still running but stalled', `opencode-delegate wait ${t} to keep waiting, or cancel ${t} --keep-task then retry ${t} --reason ..., or decide ${t} take_over --reason ...`]
+    case 4: return ['the provider turn ended incomplete', `opencode-delegate retry ${t} --reason ... (resumes the same Session), or SendMessage to this subagent`]
+    case 130: return ['the Attempt was cancelled', `opencode-delegate retry ${t} --reason ... to run it again, or decide ${t} take_over --reason ...`]
+    case 2: return ['usage or configuration error', `check opencode-delegate config --json${taskId ? ` and opencode-delegate status ${t}` : ''}, fix it, then spawn again`]
+    default: return undefined
+  }
+}
+
+/** Outcome and Next lines for a Task status that did not end in a worker report. */
+export function outcomeLines(s) {
+  const t = s.task_id
+  const worker = s.outcome && s.outcome.worker
+  const stalled = s.state === 'running' && s.liveness && s.liveness.possibly_stalled
+  const r = recovery(stalled ? 5 : s.exit_code, t)
+  if (r) return [`Outcome: ${r[0]} (exit ${stalled ? 5 : s.exit_code}).`, `Next: ${r[1]}`]
+  if (worker === 'no_report' || (s.state !== 'running' && !(typeof s.report === 'string' && s.report.trim()))) {
+    return ['Outcome: the worker ended without a final report (no_report).',
+      `Next: opencode-delegate recover --reports-only (restores a report present in the stream), else opencode-delegate retry ${t} --reason ... or SendMessage to this subagent.`]
+  }
+  return []
+}
+
+export function errorReport(role, what, taskId, code) {
+  const r = recovery(code, taskId)
   return [
     `[opencode-${role || 'worker'}] error · ${what}`,
-    taskId ? `Task: ${taskId} (still on record: opencode-delegate status ${taskId})` : 'No Task was started.',
+    taskId ? `Task: ${taskId} (still on record: opencode-delegate status ${taskId}; reconcile with opencode-delegate recover, then retry ${taskId} or decide ${taskId} take_over)` : 'No Task was started.',
+    ...(r ? [`Outcome: ${r[0]} (exit ${code}).`, `Next: ${r[1]}`] : []),
   ].join('\n')
 }
 
@@ -138,8 +171,11 @@ async function delegateJson($, args) {
     parsed = JSON.parse(run.stdout)
   } catch {
     const why = (run.stderr || run.stdout || '').trim().split('\n').slice(-3).join(' ')
-    throw new Error(`opencode-delegate ${args[0]} exited ${run.exitCode}: ${why || 'no output'}`)
+    const err = new Error(`opencode-delegate ${args[0]} exited ${run.exitCode}: ${why || 'no output'}`)
+    err.exitCode = run.exitCode
+    throw err
   }
+  if (parsed && typeof parsed === 'object' && parsed.exit_code == null && recovery(run.exitCode)) parsed.exit_code = run.exitCode
   return parsed
 }
 
@@ -196,7 +232,7 @@ async function* modStep($, e, rec) {
     return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(started))
   }
   const status = await delegateJson($, ['status', rec.taskId, '--json'])
-  if (status.state === 'running') return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(status))
+  if (status.state === 'running' && !(status.liveness && status.liveness.possibly_stalled)) return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(status))
   await $.store.set(KEY(e.agentId), { ...rec, done: true })
   return yield* say(e, finalReport(rec.role, status))
 }
@@ -279,7 +315,9 @@ export function register(on) {
     try {
       return yield* modStep($, e, rec)
     } catch (err) {
-      return yield* say(e, errorReport(rec.role, String((err && err.message) || err), rec.taskId))
+      // A failed or timed-out process call ends the turn: never another wait row.
+      const live = ours.get(e.agentId) || rec
+      return yield* say(e, errorReport(rec.role, String((err && err.message) || err), live.taskId || rec.taskId, err && err.exitCode))
     }
   }).catch(async function* ($, e, next) {
     if (e.agentId === undefined || !ours.has(e.agentId)) return yield* next(e)

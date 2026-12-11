@@ -1,10 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
-import { finalReport, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
+import { errorReport, finalReport, outcomeLines, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
 
 // Stubs shared by the event tests: a Map-backed store, agent registration, a spawn that
 // answers with agentId and cwd, and a delegate.sh whose replies the test scripts.
-function setup(on, opts: { listCwd?: string; status?: object; start?: object; retry?: object; processThrows?: boolean; storeThrows?: boolean; policy?: object | null } = {}) {
+function setup(on, opts: { listCwd?: string; status?: object; start?: object; retry?: object; processThrows?: boolean; fail?: { op: string; exitCode: number; stderr?: string }; storeThrows?: boolean; policy?: object | null } = {}) {
   const saved = new Map()
   const runs: { argv: string[] }[] = []
   const configs: { argv: string[] }[] = []
@@ -27,6 +27,7 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
     runs.push({ argv: e.argv })
     if (opts.processThrows) return { deny: 'spawn failed' }
     const op = e.argv[2]
+    if (opts.fail && opts.fail.op === op) return { value: { exitCode: opts.fail.exitCode, stdout: '', stderr: opts.fail.stderr ?? 'boom' } }
     const body = op === 'start'
       ? (opts.start ?? { task_id: 'task_1', state: 'running', model: 'oc/cheap', elapsed_seconds: 0 })
       : op === 'retry' || op === 'cancel'
@@ -249,4 +250,71 @@ test('tool.call refuses the wait of another Task or with other flags', async ($,
   for (const bad of [`${root} wait task_2 --poll-timeout 50 --json`, `${root} wait task_1 --poll-timeout 5 --json`, `${root} wait task_1 --json`]) {
     expect('deny' in (await $.tool.call({ tool: 'Bash', command: bad, agentId: 'oc1' }))).toBe(true)
   }
+})
+
+test('exit 127 from start ends the subagent with the doctor fix and no wait row', async ($, on) => {
+  setup(on, { fail: { op: 'start', exitCode: 127, stderr: 'opencode: command not found' } })
+  await spawn($, 'workflow-skills:opencode-worker')
+  const r = await step($, 'oc1')
+  expect(r.stopReason).toBe('end_turn')
+  expect(r.answer.includes('No Task was started.')).toBe(true)
+  expect(r.answer.includes('Outcome: missing or unsupported OpenCode CLI (exit 127).')).toBe(true)
+  expect(r.answer.includes('install.sh --doctor')).toBe(true)
+})
+
+test('exit 2 from status ends the subagent naming the Task and the config check', async ($, on) => {
+  const { saved } = setup(on, { fail: { op: 'status', exitCode: 2 } })
+  saved.set('opencode-mod:oc9', { role: 'worker', cwd: '/work', prompt: 'p', taskId: 'task_1' })
+  const r = await step($, 'oc9')
+  expect(r.stopReason).toBe('end_turn')
+  expect(r.answer.includes('Task: task_1')).toBe(true)
+  expect(r.answer.includes('Outcome: usage or configuration error (exit 2).')).toBe(true)
+  expect(r.answer.includes('opencode-delegate config --json')).toBe(true)
+})
+
+test('a failing process call after the Task started names the Task and never waits again', async ($, on) => {
+  const { saved } = setup(on, { processThrows: true })
+  saved.set('opencode-mod:oc9', { role: 'researcher', cwd: '/work', prompt: 'p', taskId: 'task_7' })
+  const r = await step($, 'oc9')
+  expect(r.stopReason).toBe('end_turn')
+  expect(r.toolUses).toEqual([])
+  expect(r.answer.startsWith('[opencode-researcher] error · ')).toBe(true)
+  expect(r.answer.includes('Task: task_7')).toBe(true)
+  expect(r.answer.includes('opencode-delegate recover')).toBe(true)
+})
+
+for (const [code, outcome, next] of [
+  [124, 'the Attempt hit its timeout (exit 124).', 'opencode-delegate show task_1'],
+  [4, 'the provider turn ended incomplete (exit 4).', 'opencode-delegate retry task_1'],
+  [130, 'the Attempt was cancelled (exit 130).', 'opencode-delegate retry task_1'],
+] as const) {
+  test(`an Attempt that ended with exit ${code} reports its outcome and recovery`, async ($, on) => {
+    setup(on, { status: { task_id: 'task_1', state: 'failed', exit_code: code, model: 'm', elapsed_seconds: 9, outcome: { worker: 'no_report' } } })
+    await spawn($, 'workflow-skills:opencode-worker')
+    await step($, 'oc1')
+    const r = await step($, 'oc1')
+    expect(r.stopReason).toBe('end_turn')
+    expect(r.answer.includes(`Outcome: ${outcome}`)).toBe(true)
+    expect(r.answer.includes(next)).toBe(true)
+    expect(r.answer.includes('Task: task_1')).toBe(true)
+  })
+}
+
+test('a stalled running Attempt (exit 5) ends the subagent instead of waiting forever', async ($, on) => {
+  setup(on, { status: { task_id: 'task_1', state: 'running', model: 'm', elapsed_seconds: 900, liveness: { possibly_stalled: true } } })
+  await spawn($, 'workflow-skills:opencode-worker')
+  await step($, 'oc1')
+  const r = await step($, 'oc1')
+  expect(r.stopReason).toBe('end_turn')
+  expect(r.answer.includes('Outcome: the Attempt is still running but stalled (exit 5).')).toBe(true)
+  expect(r.answer.includes('cancel task_1 --keep-task')).toBe(true)
+})
+
+test('a no_report result names recover --reports-only and retry', () => {
+  const lines = outcomeLines({ task_id: 'task_1', state: 'completed', exit_code: 0, outcome: { worker: 'no_report' } })
+  expect(lines[0]).toBe('Outcome: the worker ended without a final report (no_report).')
+  expect(lines[1].includes('recover --reports-only')).toBe(true)
+  expect(lines[1].includes('retry task_1')).toBe(true)
+  expect(outcomeLines({ task_id: 'task_1', state: 'completed', exit_code: 0, report: 'ok', outcome: { worker: 'done' } })).toEqual([])
+  expect(errorReport('worker', 'x', undefined, 1)).toBe('[opencode-worker] error · x\nNo Task was started.')
 })
