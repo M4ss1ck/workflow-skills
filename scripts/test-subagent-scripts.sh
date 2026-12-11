@@ -2445,6 +2445,42 @@ run_delegate "$oc" wait "$link_task" --poll-timeout 30 >/dev/null
 tail -1 "$stub_dir/opencode-create.jsonl" | jq -e '.parentID == "ses_parent" and .permissions == []' >/dev/null \
   || fail "opencode: --new-session child payload wrong"
 jq -e '.session_id == "ses_child2"' "$td/task.json" >/dev/null || fail "opencode: --new-session id not recorded"
+
+# Same-Session retry and resume continue the linked child: no session.create, no --standalone.
+: >"$stub_dir/opencode.args"
+TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent \
+  run_delegate "$oc" retry "$link_task" --reason "same child" "again" >/dev/null
+run_delegate "$oc" wait "$link_task" --poll-timeout 30 >/dev/null
+TEST_OPENCODE_SESSION_ID=ses_parent STUB_PARENTS=ses_parent \
+  run_delegate "$oc" resume ses_child2 --reason "resume child" "again" >/dev/null
+run_delegate "$oc" wait "$link_task" --poll-timeout 30 >/dev/null
+[ "$(wc -l <"$stub_dir/opencode-create.jsonl")" -eq 2 ] || fail "opencode: same-Session retry created a session"
+[ "$(grep -c -- '--session ses_child2' "$stub_dir/opencode.args")" -eq 2 ] \
+  || fail "opencode: same-Session retry/resume did not continue the child: $(cat "$stub_dir/opencode.args")"
+grep -q -- '--standalone' "$stub_dir/opencode.args" && fail "opencode: linked retry used --standalone"
+jq -e '.link == "linked" and .parent_session_id == "ses_parent"' "$td/task.json" >/dev/null \
+  || fail "opencode: same-Session retry changed the link: $(cat "$td/task.json")"
+
+# Parent gone: the new Session nests under the current caller.
+STUB_SESSION=ses_child3 TEST_OPENCODE_SESSION_ID=ses_parent2 STUB_PARENTS=ses_parent2 \
+  run_delegate "$oc" retry "$link_task" --new-session --reason "parent gone" "again" >/dev/null
+run_delegate "$oc" wait "$link_task" --poll-timeout 30 >/dev/null
+tail -1 "$stub_dir/opencode-create.jsonl" | jq -e '.parentID == "ses_parent2" and .permissions == []' >/dev/null \
+  || fail "opencode: parent-gone retry did not link to the caller: $(tail -1 "$stub_dir/opencode-create.jsonl")"
+jq -e '.link == "linked" and .parent_session_id == "ses_parent2" and .session_id == "ses_child3"' "$td/task.json" >/dev/null \
+  || fail "opencode: parent-gone relink not recorded: $(cat "$td/task.json")"
+last_event "$td" link_parent_gone | grep -q '"new_parent_session_id":"ses_parent2"' || fail "opencode: no link_parent_gone event"
+grep -n 'session.move' "$stub_dir/opencode-api.args" | grep -q 'sessionID=ses_child3' || fail "opencode: relinked child not moved"
+
+# Parent gone and no linkable caller: standalone, link_fallback recorded, no create.
+STUB_SESSION=ses_solo run_delegate "$oc" retry "$link_task" --new-session --reason "no parent" "again" >/dev/null
+run_delegate "$oc" wait "$link_task" --poll-timeout 30 >/dev/null
+[ "$(wc -l <"$stub_dir/opencode-create.jsonl")" -eq 3 ] || fail "opencode: standalone fallback created a linked session"
+jq -e '.link == "standalone" and .server == "standalone" and .link_fallback_reason == "parent_not_found" and .session_id == "ses_solo"' "$td/task.json" >/dev/null \
+  || fail "opencode: parent-gone standalone fallback wrong: $(cat "$td/task.json")"
+last_event "$td" link_fallback | grep -q '"reason":"parent_not_found"' || fail "opencode: no link_fallback on parent-gone retry"
+api_arg 'patch /api/session/ses_child3' && fail "opencode: superseded linked session archived"
+[ -s "$stub_dir/invariant-violations" ] && fail "opencode: --standalone touched a linked session: $(cat "$stub_dir/invariant-violations")"
 run_delegate "$oc" decide "$link_task" accept --reason "linked fixture" >/dev/null
 run_delegate "$oc" archive >/dev/null
 api_arg 'patch /api/session/ses_child' && fail "opencode: a linked session was archived: $(cat "$stub_dir/opencode-api.args")"
