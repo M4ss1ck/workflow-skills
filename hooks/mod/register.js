@@ -8,6 +8,10 @@
 //   middle steps answer with one Bash row: `wait TASK --poll-timeout 50 --json`, so no
 //                request is silent for long; tool.call/tool.check allow exactly that command;
 //   last step    once the Attempt is no longer running, says the report and ends the turn.
+// Lifecycle: a SendMessage resume (agent.spawn with e.resume) stores the message, and the next
+// step runs `retry TASK --json --reason <first line> -- <message>` on the same Session; a resume
+// while the Attempt still runs is denied. An aborted turn (stop) runs `cancel --keep-task`.
+// Records live in the store, so a reload continues the same Task.
 // delegate.sh stays the engine: Tasks, verification and decisions are unchanged.
 //
 // Failure isolation: every hook falls back to next(e) for anything that is not one of these
@@ -148,8 +152,32 @@ async function recordOf($, agentId) {
   return rec
 }
 
+/** `retry` arguments for a SendMessage follow-up: first line as the reason, the whole message as the fix. */
+export function retryArgs(taskId, message) {
+  const text = String(message || '').trim() || 'Continue.'
+  const reason = text.split('\n')[0].slice(0, 200)
+  return ['retry', taskId, '--json', '--reason', reason, '--', text]
+}
+
+export const RUNNING_REFUSAL = taskId =>
+  `its OpenCode Attempt on Task ${taskId} is still running, so the message would not reach the worker. ` +
+  'Wait for the completion notice and send it then, or stop the subagent first (that cancels the Attempt and keeps the Task).'
+
+async function save($, agentId, rec) {
+  ours.set(agentId, rec)
+  await $.store.set(KEY(agentId), rec)
+}
+
 async function* modStep($, e, rec) {
   const root = $.plugin.root
+  if (rec.taskId && rec.pending != null) {
+    // A SendMessage follow-up: the next Attempt of the same Task, on the same Session.
+    const retried = await delegateJson($, retryArgs(rec.taskId, rec.pending))
+    rec = { ...rec, pending: null, done: false }
+    await save($, e.agentId, rec)
+    if (retried.state !== 'running') return yield* say(e, finalReport(rec.role, { task_id: rec.taskId, ...retried }))
+    return yield* bashRow(e, waitCommand(root, rec.taskId), rowTitle(retried))
+  }
   if (!rec.taskId) {
     // The subagent's own directory: its worktree under isolation: worktree, else the session's.
     const info = await $.agent.list().then(list => list.find(a => a.id === e.agentId), () => undefined)
@@ -180,6 +208,20 @@ export function register(on) {
   }).catch(($, e, next) => next(e))
 
   on('agent.spawn', async ($, e, next) => {
+    if (e.resume && e.resume.agentId !== undefined) {
+      const id = e.resume.agentId
+      const rec = await recordOf($, id)
+      if (rec === undefined) return next(e)
+      if (!rec.taskId) {
+        // Never started: the message becomes the prompt of the first Attempt.
+        await save($, id, { ...rec, prompt: e.prompt || rec.prompt })
+        return next(e)
+      }
+      const status = await delegateJson($, ['status', rec.taskId, '--json'])
+      if (status.state === 'running') return { deny: RUNNING_REFUSAL(rec.taskId) }
+      await save($, id, { ...rec, pending: e.prompt || '', done: false })
+      return next(e)
+    }
     const role = roleOfType(e.subagentType)
     const spawned = await next(e)
     if (role === undefined || e.resume || !spawned || spawned.agentId === undefined) return spawned
@@ -209,6 +251,17 @@ export function register(on) {
     if (e.agentId === undefined || !ours.has(e.agentId)) return yield* next(e)
     return yield* say(e, errorReport(ours.get(e.agentId).role, `the mod failed (${next.error ? next.error.kind : 'unknown'})`))
   })
+
+  // Stopping the subagent cancels the running Attempt and keeps the Task for the supervisor.
+  on('turn.complete', async ($, e, next) => {
+    if (e.agentId === undefined || !(e.isAborted || e.reason === 'aborted')) return next(e)
+    const rec = await recordOf($, e.agentId)
+    if (rec !== undefined && rec.taskId && !rec.done) {
+      await $.process.run(['bash', delegatePath($.plugin.root), 'cancel', rec.taskId, '--keep-task', '--json'], { timeoutMs: 60_000 })
+      await save($, e.agentId, { ...rec, pending: null, done: true })
+    }
+    return next(e)
+  }).catch(($, e, next) => next(e))
 
   // A mod subagent runs its own Task's wait and nothing else.
   on('tool.call', async ($, e, next) => {
