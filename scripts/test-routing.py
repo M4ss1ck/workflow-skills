@@ -25,6 +25,10 @@ sys.dont_write_bytecode = True  # keep __pycache__ out of the skill directory
 sys.path.insert(0, SCRIPTS)
 import routing  # noqa: E402
 
+# Never read the real ~/.claude: whether the mod is installed there would change
+# denial texts. Tests that need it installed build it under this directory.
+os.environ["CLAUDE_CONFIG_DIR"] = tempfile.mkdtemp(prefix="routing-claude-")
+
 # doctor() asks delegate.sh link-status, which probes the OpenCode service;
 # unit tests pass this instead so they stay deterministic.
 FAKE_LINK = lambda: {"would_link": False, "reason": "no_parent_env"}  # noqa: E731
@@ -1176,7 +1180,7 @@ class ReadOnlyAgents(Env):
                 self.assertIsNone(self.call(tool_input={"prompt": "fix it", "subagent_type": kind}))
         self.assertEqual(routing.show(pid, self.store)["status"], "granted")
         events = [json.loads(l) for l in open(os.path.join(self.store.root, "audit.jsonl"))]
-        self.assertEqual(sum(1 for e in events if e["event"] == "allow_mod_agent"), 4)
+        self.assertEqual(sum(1 for e in events if e["event"] == "allow_mod_agent"), len(routing.MOD_AGENT_TYPES))
 
     def test_policy_off_denies_the_mod_agent_types_only(self):
         self.set_policy("off")
@@ -1188,23 +1192,41 @@ class ReadOnlyAgents(Env):
         self.assertIsNone(self.call(tool_input={"prompt": "x", "subagent_type": "general-purpose"}))
         self.assertIsNone(self.call(tool="SendMessage", tool_input={"to": "x", "message": "m"}))
 
-    def test_denial_names_the_mod_types_only_under_the_plugin(self):
+    def test_denial_names_the_mod_types_only_where_the_mod_is_installed(self):
         frozen = routing.denial_text("claude:s-1", "create", "abc123", "explicit")
         self.assertEqual(hashlib.sha256(frozen.encode()).hexdigest()[:16], "77f51df3197a5391")
-        old = os.environ.pop("CLAUDE_PLUGIN_ROOT", None)
-        try:
-            plain = self.call(tool_input={"prompt": "x", "subagent_type": "general-purpose"})
-            os.environ["CLAUDE_PLUGIN_ROOT"] = self.tmp
-            hinted = self.call(tool_input={"prompt": "y", "subagent_type": "general-purpose"})
-        finally:
-            os.environ.pop("CLAUDE_PLUGIN_ROOT", None)
-            if old is not None:
-                os.environ["CLAUDE_PLUGIN_ROOT"] = old
-        plain, hinted = (o["hookSpecificOutput"]["permissionDecisionReason"] for o in (plain, hinted))
+        conf = os.environ["CLAUDE_CONFIG_DIR"]
+        reason = lambda o: o["hookSpecificOutput"]["permissionDecisionReason"]
+        plain = reason(self.call(tool_input={"prompt": "x", "subagent_type": "general-purpose"}))
         self.assertNotIn("opencode-worker", plain)
         self.assertTrue(plain.endswith("Details: the opencode-subagent skill."))
-        self.assertTrue(hinted.endswith(routing.MOD_HINT))
+        # install.sh's skills-dir link
+        link = os.path.join(conf, "skills", "opencode-mod", ".claude-plugin")
+        os.makedirs(link)
+        with open(os.path.join(link, "plugin.json"), "w") as f:
+            f.write('{"name": "opencode-mod"}')
+        try:
+            self.assertTrue(reason(self.call(tool_input={"prompt": "y", "subagent_type": "general-purpose"})).endswith(routing.MOD_HINT))
+        finally:
+            shutil.rmtree(os.path.join(conf, "skills"))
+        # a marketplace install
+        os.makedirs(os.path.join(conf, "plugins"), exist_ok=True)
+        path = os.path.join(conf, "plugins", "installed_plugins.json")
+        with open(path, "w") as f:
+            json.dump({"plugins": {"opencode-mod@workflow-skills": [{}]}}, f)
+        try:
+            self.assertTrue(reason(self.call(tool_input={"prompt": "z", "subagent_type": "general-purpose"})).endswith(routing.MOD_HINT))
+        finally:
+            os.remove(path)
+        self.assertFalse(routing.mod_loaded("codex"))
         self.assertIn("opencode-worker", routing.MOD_HINT)
+
+    def test_every_mod_type_spelling_passes_and_matches_its_bare_name(self):
+        for t in ("opencode-mod:opencode-worker", "workflow-skills:opencode-researcher", "opencode-worker"):
+            self.assertIn(t, routing.MOD_AGENT_TYPES)
+        self.assertTrue(routing.same_type("opencode-mod:opencode-worker", "opencode-worker"))
+        self.assertTrue(routing.same_type("opencode-worker", "workflow-skills:opencode-worker"))
+        self.assertFalse(routing.same_type("other:opencode-worker", "opencode-worker"))
 
     def test_a_readonly_call_never_spends_an_open_grant(self):
         pid = self.grant_native(tool_input={"prompt": "implement it", "subagent_type": "general-purpose"})

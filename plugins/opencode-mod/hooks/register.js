@@ -28,7 +28,9 @@
 // Failure isolation: every hook falls back to next(e) for anything that is not one of these
 // subagents; for one of them, an error ends the turn with an error report.
 
-export const PLUGIN = 'workflow-skills'
+export const PLUGIN = 'opencode-mod'
+// Before #50 the mod shipped in the workflow-skills plugin; its prefix still maps.
+export const PREFIXES = [PLUGIN, 'workflow-skills']
 export const ROLES = { 'opencode-worker': 'worker', 'opencode-researcher': 'researcher' }
 export const POLL_SECONDS = 50
 const KEY = id => `opencode-mod:${id}`
@@ -39,9 +41,9 @@ const SHARED =
   'The worker sees only the prompt, never this conversation: give it the goal, the paths, what must not change and how success is checked.'
 
 const RELAY =
-  'This agent type is run by the workflow-skills mod, which answers every turn of this conversation itself. ' +
+  'This agent type is run by the opencode-mod plugin, which answers every turn of this conversation itself. ' +
   'The Bash rows are its progress rows. If you are ever called, use no tool and reply only: ' +
-  '"The workflow-skills mod did not run this turn. Check that the plugin is enabled; the transcript names any error."'
+  '"The opencode-mod plugin did not run this turn. Check that the plugin is enabled; the transcript names any error."'
 
 export const AGENT_SPECS = [
   {
@@ -65,19 +67,54 @@ export const AGENT_SPECS = [
 /** The role for a subagent type, plugin-prefixed or bare; undefined for any other type. */
 export function roleOfType(type) {
   if (typeof type !== 'string') return undefined
-  const bare = type.startsWith(`${PLUGIN}:`) ? type.slice(PLUGIN.length + 1) : type
+  const prefix = PREFIXES.find(p => type.startsWith(`${p}:`))
+  const bare = prefix ? type.slice(prefix.length + 1) : type
   return Object.prototype.hasOwnProperty.call(ROLES, bare) ? ROLES[bare] : undefined
 }
 
 const quote = s => `'${String(s).replace(/'/g, `'\\''`)}'`
 
-export function delegatePath(root) {
-  return `${root}/skills/opencode-subagent/scripts/delegate.sh`
+/**
+ * Finds the engine, printing its absolute path: the checkout's own delegate.sh when this plugin
+ * is loaded from a workflow-skills checkout (install.sh's ~/.claude/skills/opencode-mod symlink,
+ * or --plugin-dir), so the mod and the engine come from one tree; else opencode-delegate on
+ * PATH (a marketplace copy of this plugin carries no engine). `cd` + `pwd -P` resolves the
+ * symlink portably (no realpath -e on macOS). Exits 127 when neither exists.
+ */
+export const RESOLVE_SCRIPT =
+  'd="$1/../../skills/opencode-subagent/scripts"; ' +
+  'if [ -f "$d/delegate.sh" ] && d=$(cd "$d" && pwd -P); then printf "%s\\n" "$d/delegate.sh"; ' +
+  'elif p=$(command -v opencode-delegate); then printf "%s\\n" "$p"; else exit 127; fi'
+
+export const NO_ENGINE =
+  'opencode-delegate was not found: neither a workflow-skills checkout beside this plugin nor opencode-delegate on PATH. ' +
+  'Run bash scripts/install.sh in the workflow-skills checkout.'
+
+let engine // Promise of the engine's path, once per module load; a failure is retried next call.
+
+/** The engine's absolute path, or throws (exit 127) with the install fix. */
+export async function delegatePath($) {
+  if (!engine) {
+    engine = $.process.run(['bash', '-c', RESOLVE_SCRIPT, 'resolve', $.plugin.root], { timeoutMs: 10_000 }).then(r => {
+      const path = r && r.exitCode === 0 ? String(r.stdout || '').trim() : ''
+      if (path) return path
+      const err = new Error(NO_ENGINE)
+      err.exitCode = 127
+      throw err
+    })
+    engine.catch(() => { engine = undefined })
+  }
+  return engine
+}
+
+/** For tests: forget the resolved engine. */
+export function resetEngine() {
+  engine = undefined
 }
 
 /** The one command a mod subagent may run: its Task's wait. */
-export function waitCommand(root, taskId) {
-  return `bash ${quote(delegatePath(root))} wait ${taskId} --poll-timeout ${POLL_SECONDS} --json`
+export function waitCommand(delegate, taskId) {
+  return `bash ${quote(delegate)} wait ${taskId} --poll-timeout ${POLL_SECONDS} --json`
 }
 
 export function elapsed(seconds) {
@@ -195,7 +232,7 @@ async function* deliver($, e, rec, report) {
 
 /** Run delegate.sh with --json; resolves to the parsed object or throws with the reason. */
 async function delegateJson($, args) {
-  const run = await $.process.run(['bash', delegatePath($.plugin.root), ...args], { timeoutMs: 120_000 })
+  const run = await $.process.run(['bash', await delegatePath($), ...args], { timeoutMs: 120_000 })
   let parsed
   try {
     parsed = JSON.parse(run.stdout)
@@ -273,7 +310,7 @@ async function* handBack($, e, rec, report) {
 }
 
 async function* modStep($, e, rec) {
-  const root = $.plugin.root
+  const root = await delegatePath($)
   const done = report => handBack($, e, rec, report)
   // A step after the hand-back (no SubagentHandback tool, or the call refused): the same report as text.
   if (rec.handback != null && rec.pending == null) return yield* say(e, rec.handback)
@@ -355,9 +392,9 @@ export function compareVersions(a, b) {
  * { version, delegatePath, config, doctor } where config is `config --json`, doctor is
  * `route doctor --json`, each undefined when it could not be read.
  */
-export function setupReport({ version, delegatePath: onPath, config, doctor }) {
+export function setupReport({ version, delegatePath: onPath, engine, config, doctor }) {
   const ok = b => (b ? 'ok  ' : 'MISSING')
-  const lines = ['workflow-skills mod setup', `${ok(true)} mod loaded (opencode-worker, opencode-researcher registered)`]
+  const lines = ['opencode-mod setup', `${ok(true)} mod loaded (opencode-worker, opencode-researcher registered)`]
   const cmp = version ? compareVersions(version, MIN_CLAUDE) : NaN
   lines.push(Number.isNaN(cmp)
     ? `MISSING Claude Code version unknown (tested minimum ${MIN_CLAUDE})`
@@ -365,6 +402,7 @@ export function setupReport({ version, delegatePath: onPath, config, doctor }) {
   lines.push(onPath
     ? `${ok(true)} opencode-delegate at ${onPath.trim()}`
     : `${ok(false)} opencode-delegate not on PATH: run bash scripts/install.sh in the workflow-skills checkout`)
+  if (engine !== null) lines.push(engine ? `${ok(true)} engine ${String(engine).trim()}` : `${ok(false)} engine: ${NO_ENGINE}`)
   if (config) {
     const v = k => (config[k] ? `${config[k].value} (${config[k].source})` : 'unset')
     lines.push(`${ok(true)} policy ${v(POLICY_KEY)}`)
@@ -377,7 +415,7 @@ export function setupReport({ version, delegatePath: onPath, config, doctor }) {
   const regs = (host && host.registrations) || []
   const missing = regs.flatMap(r => r.missing_events || [])
   if (!doctor) lines.push(`${ok(false)} routing hooks unknown: run opencode-delegate route doctor`)
-  else if (regs.length === 0) lines.push(`     routing hooks: none in settings (this plugin's own hooks.json applies while it is enabled)`)
+  else if (regs.length === 0) lines.push(`     routing hooks: none in settings (the workflow-skills plugin's hooks.json applies while it is enabled)`)
   else lines.push(`${missing.length ? 'PART' : 'ok  '} routing hooks registered in ${regs.map(r => r.path).join(', ')}${missing.length ? `; missing ${missing.join(', ')}` : ''}`)
   return lines.join('\n')
 }
@@ -385,14 +423,14 @@ export function setupReport({ version, delegatePath: onPath, config, doctor }) {
 async function gatherSetup($, cwd) {
   const run = argv => $.process.run(argv, { timeoutMs: 30_000 }).then(r => (r && r.exitCode === 0 ? r.stdout : undefined), () => undefined)
   const json = s => { try { return s ? JSON.parse(s) : undefined } catch { return undefined } }
-  const d = delegatePath($.plugin.root)
+  const d = await delegatePath($).catch(() => undefined)
   const [version, onPath, config, doctor] = await Promise.all([
     run(['claude', '--version']),
     run(['bash', '-c', 'command -v opencode-delegate']),
-    run(['bash', d, 'config', '--json', ...(cwd ? ['--cwd', cwd] : [])]).then(json),
-    run(['bash', d, 'route', 'doctor', '--json']).then(json),
+    d ? run(['bash', d, 'config', '--json', ...(cwd ? ['--cwd', cwd] : [])]).then(json) : undefined,
+    d ? run(['bash', d, 'route', 'doctor', '--json']).then(json) : undefined,
   ])
-  return { version, delegatePath: onPath, config, doctor }
+  return { version, delegatePath: onPath, engine: d, config, doctor }
 }
 
 export function register(on) {
@@ -465,7 +503,7 @@ export function register(on) {
     if (e.agentId === undefined || !(e.isAborted || e.reason === 'aborted')) return next(e)
     const rec = await recordOf($, e.agentId)
     if (rec !== undefined && rec.taskId && !rec.done) {
-      await $.process.run(['bash', delegatePath($.plugin.root), 'cancel', rec.taskId, '--keep-task', '--json'], { timeoutMs: 60_000 })
+      await $.process.run(['bash', await delegatePath($), 'cancel', rec.taskId, '--keep-task', '--json'], { timeoutMs: 60_000 })
       await save($, e.agentId, { ...rec, pending: null, done: true })
     }
     return next(e)
@@ -476,10 +514,10 @@ export function register(on) {
     if (e.agentId === undefined) return next(e)
     const rec = await recordOf($, e.agentId)
     if (rec === undefined) return next(e)
-    if (e.tool === 'Bash' && rec.taskId && e.command === waitCommand($.plugin.root, rec.taskId)) return next(e)
+    if (e.tool === 'Bash' && rec.taskId && e.command === waitCommand(await delegatePath($), rec.taskId)) return next(e)
     if (e.tool === HANDBACK_TOOL && rec.handback != null) return next(e)
     return { deny: 'An opencode subagent runs only its own opencode-delegate wait and the hand-back of its report.' }
-  }).catch(($, e, next) => (e.agentId !== undefined && ours.has(e.agentId) ? { deny: 'The workflow-skills mod failed; nothing was run.' } : next(e)))
+  }).catch(($, e, next) => (e.agentId !== undefined && ours.has(e.agentId) ? { deny: 'The opencode-mod plugin failed; nothing was run.' } : next(e)))
 
   on('tool.check', { tool: 'Bash' }, async ($, e, next) => {
     if (e.agentId === undefined) return next(e)
@@ -487,7 +525,7 @@ export function register(on) {
     if (rec === undefined) return next(e)
     // tool.check carries the tool's arguments under e.input; tool.call carries them as fields.
     const command = e.input && typeof e.input === 'object' ? e.input.command : e.command
-    return rec.taskId && command === waitCommand($.plugin.root, rec.taskId)
+    return rec.taskId && command === waitCommand(await delegatePath($), rec.taskId)
       ? { decision: 'allow', reason: "The opencode subagent's own wait on its Task." }
       : { decision: 'deny', reason: 'An opencode subagent runs only its own opencode-delegate wait.' }
   }).catch(($, e, next) => next(e))

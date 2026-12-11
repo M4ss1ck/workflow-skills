@@ -13,12 +13,15 @@
 #   scripts/install.sh --doctor    # check for claude/codex/opencode/jq on PATH
 #   scripts/install.sh --no-hooks  # skip every hook: delegation routing and context-watch
 #   scripts/install.sh --no-context-watch  # skip only the context-watch hook (claude)
-#   scripts/install.sh --remove-hooks --agent NAME  # remove only the hooks this installer added
+#   scripts/install.sh --remove-hooks --agent NAME  # remove only the hooks this installer added (claude: and the opencode-mod plugin)
 #   scripts/install.sh --remove-context-watch  # remove only the context-watch hook
+#   scripts/install.sh --no-mod    # skip the opencode-mod Claude Code plugin (claude)
+#   scripts/install.sh --remove-mod  # remove only the opencode-mod plugin link
 #
 # Symlinks are the default so edits in this repo take effect immediately.
 # Selecting claude or codex also registers the delegation routing hooks;
-# selecting claude also registers the context-watch hook.
+# selecting claude also registers the context-watch hook and links the
+# opencode-mod plugin (opencode-worker and opencode-researcher subagent types).
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -31,6 +34,7 @@ selected_targets=0
 selected_hosts=()
 hooks_mode="install"
 context_watch_mode="install"
+mod_mode="install"
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 runtime_dir="$data_home/workflow-skills/opencode-subagent"
 compare_dir="$data_home/workflow-skills/compare"
@@ -39,7 +43,7 @@ runtime_marker=".installed-by-workflow-skills"
 agent_names=(claude agents codex gemini antigravity opencode)
 
 usage() {
-  sed -n '2,21p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+  sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
 }
 
 list_agents() {
@@ -171,6 +175,22 @@ doctor() {
     opencode-delegate link-status | tail -n +2 | sed 's/^/           /'
   else
     printf '%-10s none  opencode-delegate on PATH cannot report link status (re-run install.sh)\n' "link"
+  fi
+  local mod
+  mod="$(mod_dest)"
+  if [ -L "$mod" ] && [ -f "$mod/.claude-plugin/plugin.json" ]; then
+    printf '%-10s ok    %s -> %s (opencode-mod@skills-dir)\n' "mod" "$mod" "$(readlink "$mod")"
+  elif [ -f "$mod/.claude-plugin/plugin.json" ] && [ -d "$repo_root/plugins/opencode-mod" ] \
+    && ! diff -rq -x "$runtime_marker" "$repo_root/plugins/opencode-mod" "$mod" >/dev/null 2>&1; then
+    printf '%-10s WARN  %s is a stale copy: it differs from this checkout (re-run install.sh --copy)\n' "mod" "$mod"
+  elif [ -f "$mod/.claude-plugin/plugin.json" ]; then
+    printf '%-10s ok    %s (a copy; re-run install.sh --copy after updating the checkout)\n' "mod" "$mod"
+  elif [ -L "$mod" ]; then
+    printf '%-10s WARN  %s is a broken link to %s (re-run install.sh)\n' "mod" "$mod" "$(readlink "$mod")"
+  elif plugin_registered claude opencode-mod; then
+    printf '%-10s ok    opencode-mod installed from a marketplace (a cached copy)\n' "mod"
+  else
+    printf '%-10s none  opencode-mod is not installed: no opencode-worker / opencode-researcher types (run install.sh)\n' "mod"
   fi
   if command -v opencode-delegate >/dev/null 2>&1 && opencode-delegate route identity >/dev/null 2>&1; then
     printf '%-10s\n' "routing"
@@ -381,8 +401,8 @@ plugin_registered() {  # HOST [PLUGIN]
   local plugin="${2:-workflow-skills}"
   case "$1" in
     claude)
-      [ -f "$HOME/.claude/plugins/installed_plugins.json" ] \
-        && grep -q "\"$plugin@" "$HOME/.claude/plugins/installed_plugins.json" ;;
+      local installed="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json"
+      [ -f "$installed" ] && grep -q "\"$plugin@" "$installed" ;;
     codex)
       [ -f "$HOME/.codex/config.toml" ] \
         && grep -q '^\[plugins\."workflow-skills@' "$HOME/.codex/config.toml" ;;
@@ -553,6 +573,79 @@ install_context_watch() {
   echo "hooks    claude: context-watch has Claude stop past 200k tokens (at once past 400k) and hand you a prompt for a new session; tune or disable in ${XDG_CONFIG_HOME:-~/.config}/workflow-skills/context-watch.conf, or re-run with --no-context-watch"
 }
 
+# The opencode-mod Claude Code plugin (claude only): a link (or, with --copy,
+# an owned copy) at ~/.claude/skills/opencode-mod, which Claude Code loads as
+# opencode-mod@skills-dir in new sessions. A link runs the checkout itself, so
+# edits apply without reinstalling, and the mod's engine resolves to this same
+# checkout's delegate.sh. Never a plugin install: that would be a cached copy
+# and would not change the routing hooks this installer already owns.
+mod_src="$repo_root/plugins/opencode-mod"
+
+mod_dest() {
+  printf '%s/skills/opencode-mod\n' "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
+}
+
+# Ours: a link to some workflow-skills checkout's plugins/opencode-mod (its
+# repo carries skills/opencode-subagent, or it is gone), or a copy carrying the marker.
+mod_owned() {
+  local dest="$1" target
+  if [ -L "$dest" ]; then
+    target="$(readlink "$dest")"
+    case "$target" in */plugins/opencode-mod|*/plugins/opencode-mod/) ;; *) return 1 ;; esac
+    target="${target%/}"
+    # A dangling link (the checkout moved or was deleted) is ours to replace.
+    [ ! -e "$target" ] || [ -f "${target%/plugins/opencode-mod}/skills/opencode-subagent/scripts/delegate.sh" ]
+    return
+  fi
+  [ -d "$dest" ] && [ -f "$dest/$runtime_marker" ]
+}
+
+install_claude_mod() {
+  local dest
+  dest="$(mod_dest)"
+  if [ "$mod_mode" = "skip" ]; then
+    echo "mod      claude: opencode-mod skipped; no opencode-worker / opencode-researcher subagent types"
+    return 0
+  fi
+  if plugin_registered claude opencode-mod; then
+    echo "mod      claude: the opencode-mod plugin is installed from a marketplace; not adding a second copy"
+    if mod_owned "$dest"; then rm -rf "$dest"; fi
+    return 0
+  fi
+  if [ ! -f "$mod_src/.claude-plugin/plugin.json" ]; then
+    echo "mod      claude: opencode-mod NOT installed: $mod_src is missing" >&2
+    return 0
+  fi
+  if { [ -e "$dest" ] || [ -L "$dest" ]; } && ! mod_owned "$dest"; then
+    echo "mod      claude: opencode-mod NOT installed: $dest exists and is not managed by workflow-skills" >&2
+    return 0
+  fi
+  mkdir -p "$(dirname "$dest")"
+  rm -rf "$dest"
+  if [ "$mode" = "copy" ]; then
+    cp -R "$mod_src" "$dest"
+    : > "$dest/$runtime_marker"
+    echo "mod      claude: opencode-mod copied -> $dest"
+  else
+    ln -s "$mod_src" "$dest"
+    echo "mod      claude: opencode-mod linked -> $dest"
+  fi
+  echo "mod      claude: new sessions load it as opencode-mod@skills-dir: subagent types opencode-worker and opencode-researcher; check with /opencode-setup"
+}
+
+remove_claude_mod() {
+  local dest
+  dest="$(mod_dest)"
+  if mod_owned "$dest"; then
+    rm -rf "$dest"
+    echo "mod      claude: removed $dest"
+  elif [ -e "$dest" ] || [ -L "$dest" ]; then
+    echo "mod      claude: $dest is not managed by workflow-skills; left in place" >&2
+  else
+    echo "mod      claude: opencode-mod not installed; nothing to remove"
+  fi
+}
+
 remove_context_watch() {
   local python result
   rm -rf "$cw_shim" "$cw_runtime"
@@ -619,6 +712,12 @@ while [ "$#" -gt 0 ]; do
     --remove-context-watch)
       context_watch_mode="remove"
       ;;
+    --no-mod)
+      mod_mode="skip"
+      ;;
+    --remove-mod)
+      mod_mode="remove"
+      ;;
     *) echo "unknown option: $1" >&2; exit 1 ;;
   esac
   shift
@@ -628,14 +727,17 @@ if [ "$selected_targets" -eq 0 ]; then
   add_agent claude
 fi
 
-if [ "$hooks_mode" = "remove" ] || [ "$context_watch_mode" = "remove" ]; then
+if [ "$hooks_mode" = "remove" ] || [ "$context_watch_mode" = "remove" ] || [ "$mod_mode" = "remove" ]; then
   status=0
   for host in ${selected_hosts[@]+"${selected_hosts[@]}"}; do
     if [ "$hooks_mode" = "remove" ]; then
       case "$host" in claude|codex) remove_hooks "$host" || status=1 ;; esac
     fi
-    if [ "$host" = claude ]; then
+    if [ "$host" = claude ] && { [ "$hooks_mode" = "remove" ] || [ "$context_watch_mode" = "remove" ]; }; then
       remove_context_watch || status=1
+    fi
+    if [ "$host" = claude ] && { [ "$hooks_mode" = "remove" ] || [ "$mod_mode" = "remove" ]; }; then
+      remove_claude_mod || status=1
     fi
   done
   exit "$status"
@@ -780,6 +882,7 @@ for host in ${selected_hosts[@]+"${selected_hosts[@]}"}; do
   esac
   if [ "$host" = claude ]; then
     install_context_watch
+    install_claude_mod
   fi
 done
 if [ "$enforcing" -eq 0 ]; then

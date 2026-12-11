@@ -18,6 +18,12 @@
       "source": "./plugins/context-watch",
       "description": "Past 200k tokens of context, Claude finishes its step and stops; past 400k, it stops at once. Either way it hands you a prompt to continue in a new session.",
       "category": "development"
+    },
+    {
+      "name": "opencode-mod",
+      "source": "./plugins/opencode-mod",
+      "description": "OpenCode workers as native Claude Code subagents (opencode-worker, opencode-researcher). Needs opencode-delegate on PATH: run scripts/install.sh.",
+      "category": "development"
     }
   ]
 }

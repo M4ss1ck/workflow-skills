@@ -1,6 +1,6 @@
 import { expect, test } from 'claude-code/testing'
 
-import { HANDBACK_MAX, HANDBACK_TOOL, MIN_CLAUDE, compareVersions, errorReport, finalReport, setupReport, outcomeLines, retryArgs, roleOfType, rowTitle, waitCommand } from '../../hooks/mod/register.js'
+import { HANDBACK_MAX, HANDBACK_TOOL, MIN_CLAUDE, compareVersions, errorReport, finalReport, setupReport, outcomeLines, retryArgs, roleOfType, rowTitle, waitCommand, resetEngine, NO_ENGINE, RESOLVE_SCRIPT } from '../hooks/register.js'
 
 // Stubs shared by the event tests: a Map-backed store, agent registration, a spawn that
 // answers with agentId and cwd, and a delegate.sh whose replies the test scripts.
@@ -8,6 +8,8 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
   const saved = new Map()
   const runs: { argv: string[] }[] = []
   const configs: { argv: string[] }[] = []
+  const resolves: { argv: string[] }[] = []
+  resetEngine()
   on('store.get', ($, e) => (opts.storeThrows ? { deny: 'store down' } : { value: saved.get(e.key) }))
   on('store.set', ($, e) => {
     saved.set(e.key, e.value)
@@ -28,6 +30,12 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
       if (policy === null) return { value: { exitCode: 1, stdout: '', stderr: 'boom' } }
       return { value: { exitCode: 0, stdout: JSON.stringify({ OPENCODE_SUBAGENT_DELEGATION_POLICY: policy }), stderr: '' } }
     }
+    if (e.argv[1] === '-c' && e.argv[3] === 'resolve') {
+      resolves.push({ argv: e.argv })
+      return opts.noEngine
+        ? { value: { exitCode: 127, stdout: '', stderr: '' } }
+        : { value: { exitCode: 0, stdout: `${ENGINE}\n`, stderr: '' } }
+    }
     runs.push({ argv: e.argv })
     if (opts.processThrows) return { deny: 'spawn failed' }
     const op = e.argv[2]
@@ -46,8 +54,10 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
   on('turn.complete', () => ({ text: '' }))
   on('tool.call', () => ({ result: 'ran' }))
   on('tool.check', () => ({ decision: 'allow' }))
-  return { saved, runs, configs, registered }
+  return { saved, runs, configs, registered, resolves }
 }
+
+const ENGINE = '/checkout/skills/opencode-subagent/scripts/delegate.sh'
 
 async function step($, agentId?: string) {
   const stream = $.turn.step({ turnId: 't', index: 0, model: 'claude-test', messageCount: 1, agentId })
@@ -107,7 +117,7 @@ test('a middle step is one Bash wait row titled with model, elapsed time and las
   expect(runs[1].argv.slice(2)).toEqual(['status', 'task_1', '--json'])
   const input = r.toolUses[0].input
   expect(input.description).toBe('oc/cheap · 1m15s · edit src/a.ts')
-  const cmd = waitCommand(runs[0].argv[1].replace(/\/skills\/opencode-subagent\/scripts\/delegate\.sh$/, ''), 'task_1')
+  const cmd = waitCommand(ENGINE, 'task_1')
   expect(input.command).toBe(cmd)
   expect(await $.tool.check({ tool: 'Bash', input: { command: cmd }, agentId: 'oc1' })).toEqual({ decision: 'allow', reason: "The opencode subagent's own wait on its Task." })
   expect((await $.tool.check({ tool: 'Bash', input: { command: 'rm -rf /' }, agentId: 'oc1' })).decision).toBe('deny')
@@ -396,6 +406,7 @@ test('setup report: every prerequisite present', () => {
   const out = setupReport({
     version: `${MIN_CLAUDE} (Claude Code)`,
     delegatePath: '/home/u/.local/bin/opencode-delegate\n',
+    engine: '/checkout/skills/opencode-subagent/scripts/delegate.sh',
     config: { OPENCODE_SUBAGENT_DELEGATION_POLICY: { value: 'auto', source: 'default' }, OPENCODE_SUBAGENT_MODEL: { value: 'oc/cheap', source: 'conf' }, OPENCODE_SUBAGENT_RESEARCH_MODEL: { value: 'oc/r', source: 'conf' } },
     doctor: { hosts: { claude: { registrations: [{ path: '/home/u/.claude/settings.json', missing_events: [] }] } } },
   })
@@ -403,6 +414,7 @@ test('setup report: every prerequisite present', () => {
   expect(out.includes('mod loaded')).toBe(true)
   expect(out.includes(`Claude Code ${MIN_CLAUDE}`)).toBe(true)
   expect(out.includes('opencode-delegate at /home/u/.local/bin/opencode-delegate')).toBe(true)
+  expect(out.includes('engine /checkout/skills/opencode-subagent/scripts/delegate.sh')).toBe(true)
   expect(out.includes('policy auto (default)')).toBe(true)
   expect(out.includes('worker model oc/cheap')).toBe(true)
   expect(out.includes('research model oc/r')).toBe(true)
@@ -483,4 +495,31 @@ test('an error report is handed back once, then repeated as text', async ($, on)
   const message = handed(await step($, 'oc1'))
   expect(message.includes('No Task was started.')).toBe(true)
   expect((await step($, 'oc1')).answer).toBe(message)
+})
+
+test('the engine is resolved once, from the plugin root, and every row and call uses it', async ($, on) => {
+  const { runs, resolves } = setup(on, { status: DONE })
+  await spawn($, 'opencode-mod:opencode-worker')
+  const r = await step($, 'oc1')
+  expect(r.toolUses[0].input.command).toBe(waitCommand(ENGINE, 'task_1'))
+  handed(await step($, 'oc1'))
+  expect(resolves.length).toBe(1)
+  expect(resolves[0].argv.slice(0, 4)).toEqual(['bash', '-c', RESOLVE_SCRIPT, 'resolve'])
+  expect(runs.every(x => x.argv[0] === 'bash' && x.argv[1] === ENGINE)).toBe(true)
+})
+
+test('no engine: the spawn is refused with the install fix, nothing runs, and the next spawn tries again', async ($, on) => {
+  const { runs, resolves } = setup(on, { noEngine: true })
+  const r = await spawn($, 'opencode-mod:opencode-worker')
+  expect(String(r.deny).includes(NO_ENGINE)).toBe(true)
+  expect(runs.length).toBe(0)
+  await spawn($, 'opencode-mod:opencode-researcher')
+  expect(resolves.length).toBe(2)
+})
+
+test('roleOfType maps the opencode-mod prefix, the old workflow-skills one and bare names only', () => {
+  expect(roleOfType('opencode-mod:opencode-worker')).toBe('worker')
+  expect(roleOfType('opencode-mod:opencode-researcher')).toBe('researcher')
+  expect(roleOfType('workflow-skills:opencode-worker')).toBe('worker')
+  expect(roleOfType('other:opencode-worker')).toBe(undefined)
 })

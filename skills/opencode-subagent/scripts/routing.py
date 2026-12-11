@@ -309,11 +309,14 @@ def repo_conf_warnings(cwd=None):
     return warnings
 
 
-# Subagent types of the workflow-skills Claude Code mod (hooks/mod/register.js).
+# Subagent types of the opencode-mod Claude Code plugin (plugins/opencode-mod).
 # Each one already is an opencode-delegate Task, so routing it again would send
-# OpenCode-bound work back to OpenCode as a shell command.
-MOD_AGENT_TYPES = ("opencode-worker", "opencode-researcher",
-                   "workflow-skills:opencode-worker", "workflow-skills:opencode-researcher")
+# OpenCode-bound work back to OpenCode as a shell command. The host may report a
+# type bare or with its plugin prefix; workflow-skills: is where the mod lived
+# before #50.
+MOD_BARE_TYPES = ("opencode-worker", "opencode-researcher")
+MOD_PREFIXES = ("opencode-mod:", "workflow-skills:")
+MOD_AGENT_TYPES = MOD_BARE_TYPES + tuple(p + t for p in MOD_PREFIXES for t in MOD_BARE_TYPES)
 
 
 def is_mod_agent(tool, operation, tool_input):
@@ -324,7 +327,7 @@ def is_mod_agent(tool, operation, tool_input):
 
 def same_type(ran, asked):
     """The host may report a mod type with or without its plugin prefix."""
-    strip = lambda t: t[len("workflow-skills:"):] if isinstance(t, str) and t in MOD_AGENT_TYPES[2:] else t
+    strip = lambda t: t.split(":", 1)[1] if isinstance(t, str) and t in MOD_AGENT_TYPES and ":" in t else t
     return ran == asked or (asked in MOD_AGENT_TYPES and strip(ran) == strip(asked))
 
 
@@ -714,14 +717,30 @@ def denial_text(proposal_id, operation, revision, policy, mod=False):
     ) + (MOD_HINT if mod else "")
 
 
-# Only where the mod is loaded: Claude Code exports CLAUDE_PLUGIN_ROOT to a
-# plugin's hook processes, never to settings (installer-registered) hooks.
+# Only where the mod is installed, so the hint never names types Claude lacks.
 MOD_HINT = (" Preferred native path: the subagent types opencode-worker (implementation) and opencode-researcher "
             "(research, review) run in OpenCode with no decision to record.")
 
 
+def claude_config_dir():
+    return os.environ.get("CLAUDE_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".claude")
+
+
 def mod_loaded(host):
-    return host == "claude" and bool(os.environ.get("CLAUDE_PLUGIN_ROOT"))
+    """The opencode-mod plugin is installed for Claude Code: install.sh's skills-dir
+    link (~/.claude/skills/opencode-mod, loaded as opencode-mod@skills-dir) or a
+    marketplace install recorded in installed_plugins.json."""
+    if host != "claude":
+        return False
+    root = claude_config_dir()
+    if os.path.isfile(os.path.join(root, "skills", "opencode-mod", ".claude-plugin", "plugin.json")):
+        return True
+    try:
+        with open(os.path.join(root, "plugins", "installed_plugins.json")) as f:
+            plugins = json.load(f).get("plugins", {})
+        return any(name.startswith("opencode-mod@") for name in plugins)
+    except (OSError, ValueError, AttributeError):
+        return False
 
 
 def handle_hook(payload, host_flag, store):

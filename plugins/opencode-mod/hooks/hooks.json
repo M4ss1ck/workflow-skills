@@ -1,0 +1,6 @@
+{
+  "description": "opencode-mod: registers the opencode-worker and opencode-researcher subagent types; each runs an opencode-delegate Task.",
+  "modules": [
+    "./register.js"
+  ]
+}

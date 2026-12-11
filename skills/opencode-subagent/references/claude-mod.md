@@ -1,6 +1,6 @@
 # Claude Code mod: OpenCode workers as native subagents
 
-The `workflow-skills` plugin registers two subagent types, `opencode-worker` and `opencode-researcher` (shown as `workflow-skills:opencode-worker` and `workflow-skills:opencode-researcher`). Claude starts them with the Agent tool; each one runs an `opencode-delegate` Task, shows its progress as Bash rows, and ends with the Task's report. The code is `hooks/mod/register.js`; its tests run with `claude plugin test .`.
+The `opencode-mod` plugin (`plugins/opencode-mod/`, set up by `scripts/install.sh --agent claude` or installed as `opencode-mod@workflow-skills`) registers two subagent types, `opencode-worker` and `opencode-researcher` (shown as `opencode-mod:opencode-worker` and `opencode-mod:opencode-researcher`). Claude starts them with the Agent tool; each one runs an `opencode-delegate` Task, shows its progress as Bash rows, and ends with the Task's report. The code is `plugins/opencode-mod/hooks/register.js`; its tests run with `claude plugin test plugins/opencode-mod`.
 
 ## Setup check
 
@@ -18,7 +18,7 @@ In auto mode only, the final report goes through one call to Haiku told to copy 
 
 ## Manual check
 
-`claude plugin test .` stubs the host. Before a release, check each type (`opencode-worker` and `opencode-researcher`) by hand on each surface: the CLI, the Desktop app's Code tab, and the VS Code extension's chat panel. On each, confirm:
+`claude plugin test plugins/opencode-mod` stubs the host. Before a release, check each type (`opencode-worker` and `opencode-researcher`) by hand on each surface: the CLI, the Desktop app's Code tab, and the VS Code extension's chat panel. On each, confirm:
 
 1. **Row**: asking Claude to use the type shows one subagent row named after it.
 2. **Progress rows**: while the Attempt runs, Bash rows titled `model · elapsed · last activity` follow each other, never silent for more than about a minute.
