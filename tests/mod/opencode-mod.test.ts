@@ -4,9 +4,10 @@ import { finalReport, retryArgs, roleOfType, rowTitle, waitCommand } from '../..
 
 // Stubs shared by the event tests: a Map-backed store, agent registration, a spawn that
 // answers with agentId and cwd, and a delegate.sh whose replies the test scripts.
-function setup(on, opts: { listCwd?: string; status?: object; start?: object; retry?: object; processThrows?: boolean; storeThrows?: boolean } = {}) {
+function setup(on, opts: { listCwd?: string; status?: object; start?: object; retry?: object; processThrows?: boolean; storeThrows?: boolean; policy?: object | null } = {}) {
   const saved = new Map()
   const runs: { argv: string[] }[] = []
+  const configs: { argv: string[] }[] = []
   on('store.get', ($, e) => (opts.storeThrows ? { deny: 'store down' } : { value: saved.get(e.key) }))
   on('store.set', ($, e) => {
     saved.set(e.key, e.value)
@@ -17,6 +18,12 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
   on('agent.spawn', ($, e) => ({ model: 'claude-haiku', agentId: e.description === 'native' ? 'native1' : 'oc1' }))
   on('agent.list', () => ({ value: opts.listCwd ? [{ id: 'oc1', type: 'workflow-skills:opencode-worker', cwd: opts.listCwd }] : [] }))
   on('process.run', ($, e) => {
+    if (e.argv[2] === 'config') {
+      configs.push({ argv: e.argv })
+      const policy = opts.policy === undefined ? { value: 'explicit', source: 'default' } : opts.policy
+      if (policy === null) return { value: { exitCode: 1, stdout: '', stderr: 'boom' } }
+      return { value: { exitCode: 0, stdout: JSON.stringify({ OPENCODE_SUBAGENT_DELEGATION_POLICY: policy }), stderr: '' } }
+    }
     runs.push({ argv: e.argv })
     if (opts.processThrows) return { deny: 'spawn failed' }
     const op = e.argv[2]
@@ -34,7 +41,7 @@ function setup(on, opts: { listCwd?: string; status?: object; start?: object; re
   on('turn.complete', () => ({ text: '' }))
   on('tool.call', () => ({ result: 'ran' }))
   on('tool.check', () => ({ decision: 'allow' }))
-  return { saved, runs }
+  return { saved, runs, configs }
 }
 
 async function step($, agentId?: string) {
@@ -44,9 +51,9 @@ async function step($, agentId?: string) {
   return s.value
 }
 
-async function spawn($, subagentType: string, description = 'do it', cwd = '/work') {
+async function spawn($, subagentType: string, description = 'do it', cwd = '/work', extra: object = {}) {
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
-  return $.agent.spawn({ subagentType, prompt: 'Fix the bug in src/a.ts', description, cwd })
+  return $.agent.spawn({ subagentType, prompt: 'Fix the bug in src/a.ts', description, cwd, ...extra })
 }
 
 test('the agent types map to roles, plugin-prefixed or bare, and nothing else', async () => {
@@ -198,4 +205,48 @@ test('after a reload, stored state continues the same Task instead of starting a
 
 test('retryArgs falls back to a default message', () => {
   expect(retryArgs('t', '  ')).toEqual(['retry', 't', '--json', '--reason', 'Continue.', '--', 'Continue.'])
+})
+
+test('plan mode refuses opencode-worker with a reason and starts nothing', async ($, on) => {
+  const { runs, saved } = setup(on)
+  const r = await spawn($, 'workflow-skills:opencode-worker', 'do it', '/work', { permissionMode: 'plan' })
+  expect(r.deny.includes('Plan mode') && r.deny.includes('opencode-researcher')).toBe(true)
+  expect(runs.length).toBe(0)
+  expect(saved.size).toBe(0)
+})
+
+test('plan mode allows opencode-researcher', async ($, on) => {
+  const { runs } = setup(on)
+  const r = await spawn($, 'workflow-skills:opencode-researcher', 'do it', '/work', { permissionMode: 'plan' })
+  expect(r.agentId).toBe('oc1')
+  await step($, 'oc1')
+  expect(runs[0].argv.slice(2, 6)).toEqual(['start', '--json', '--role', 'researcher'])
+})
+
+for (const type of ['workflow-skills:opencode-worker', 'opencode-researcher']) {
+  test(`${type}: policy off for the subagent's cwd refuses it, naming the policy`, async ($, on) => {
+    const { runs, configs } = setup(on, { policy: { value: 'off', source: '/work/repo/.opencode-subagent.conf' } })
+    const r = await spawn($, type, 'do it', '/work/repo')
+    expect(r.deny.includes('policy for this directory is off') && r.deny.includes('/work/repo/.opencode-subagent.conf')).toBe(true)
+    expect(configs[0].argv.slice(2)).toEqual(['config', '--json', '--cwd', '/work/repo'])
+    expect(runs.length).toBe(0)
+  })
+}
+
+test('an unreadable policy refuses the spawn; a native agent never reads it', async ($, on) => {
+  const { configs } = setup(on, { policy: null })
+  expect((await spawn($, 'workflow-skills:opencode-worker')).deny.includes('could not be read')).toBe(true)
+  expect((await spawn($, 'general-purpose', 'native', '/work', { permissionMode: 'plan' })).agentId).toBe('native1')
+  expect(configs.length).toBe(1)
+})
+
+test('tool.call refuses the wait of another Task or with other flags', async ($, on) => {
+  const { runs } = setup(on)
+  await spawn($, 'workflow-skills:opencode-worker')
+  await step($, 'oc1')
+  const root = `bash '${runs[0].argv[1]}'`
+  expect(await $.tool.call({ tool: 'Bash', command: `${root} wait task_1 --poll-timeout 50 --json`, agentId: 'oc1' })).toEqual({ result: 'ran' })
+  for (const bad of [`${root} wait task_2 --poll-timeout 50 --json`, `${root} wait task_1 --poll-timeout 5 --json`, `${root} wait task_1 --json`]) {
+    expect('deny' in (await $.tool.call({ tool: 'Bash', command: bad, agentId: 'oc1' }))).toBe(true)
+  }
 })
