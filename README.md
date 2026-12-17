@@ -15,6 +15,8 @@ The `skills/` directory is the source of truth and follows the open `SKILL.md` l
 | [orchestrate](skills/orchestrate/SKILL.md) | `/orchestrate <issue or brief>` runs the whole delegation loop: fetch the ticket, branch, one verified packet per committable unit, commit and push as it lands, then a PR. |
 | [compare](skills/compare/SKILL.md) | `/compare <issue or brief> <model A> <model B>` runs the same work through two models, each in its own worktree under the same supervision, then gives a factual verdict and a suggested pick, so you know which model to use for the next `/orchestrate`. |
 | [frugal](skills/frugal/SKILL.md) | `/frugal <issue or brief>` works on it solo while saving tokens: read only what is needed, few tool calls, terse text, commit often. |
+| [extract-voice](skills/extract-voice/SKILL.md) | `/extract-voice` learns how you write (posts, emails, a LinkedIn export) into a local profile: `SOUL.md` (what you think), `STYLE.md` (how you write, with lintable rules) and real examples. Hypotheses are checked with minimal-pair choices (same idea, one thing changed) in the chat or a local HTML deck, then with a blind holdout test. |
+| [my-voice](skills/my-voice/SKILL.md) | `/my-voice <what to write>` drafts posts and messages in that voice without inventing facts, lints the draft with `voice-tool`, and turns your edits into logged corrections. |
 | [propose-commit-message](skills/propose-commit-message/SKILL.md) | Proposes a Conventional Commits message for the current work (staged changes if any) without committing. Pairs with report-changes at the end of a task. |
 | [context-watch](skills/context-watch/SKILL.md) | Reports how large the current Claude Code session's context is. Its companion hook warns once the context passes 200k and 400k tokens (see [Context watch](#context-watch)). |
 
@@ -63,12 +65,12 @@ cd workflow-skills
 scripts/install.sh                  # ~/.claude/skills (default)
 scripts/install.sh --agent codex    # ~/.agents/skills and ~/.codex/skills
 scripts/install.sh --agent gemini   # ~/.gemini/skills
-scripts/install.sh --agent opencode # OpenCode config dir: skills, agents, /orchestrate, /compare and /frugal
+scripts/install.sh --agent opencode # OpenCode config dir: skills, agents, /orchestrate, /compare, /frugal, /extract-voice and /my-voice
 scripts/install.sh --all            # every known target
 scripts/install.sh --copy           # copy instead of symlink
 scripts/install.sh --dir PATH       # custom skills directory
 scripts/install.sh --list-agents
-scripts/install.sh --doctor         # check CLIs, the worker, /orchestrate, /compare, /frugal, model-compare, and routing
+scripts/install.sh --doctor         # check CLIs, the worker, /orchestrate, /compare, /frugal, the voice commands, model-compare, voice-tool, and routing
 scripts/install.sh --no-hooks       # skip every hook (delegation routing and context-watch)
 scripts/install.sh --no-context-watch               # skip only the context-watch hook
 scripts/install.sh --remove-hooks --agent claude   # remove only the hooks and the opencode-mod plugin it added
@@ -85,7 +87,7 @@ For Claude Code, the same run also sets up the `opencode-mod` plugin (OpenCode w
 
 The skill is the portable core: Claude Code loads `skills/<name>/SKILL.md` and exposes it as `/<name>`, and Codex loads the same skill and invokes it as `$orchestrate` or through `/skills`. The Claude Code plugin namespaces it as `/workflow-skills:orchestrate`.
 
-OpenCode keeps commands in a registry separate from skills, so `scripts/install.sh --agent opencode` also writes `orchestrate.md`, `compare.md` and `frugal.md` under OpenCode's config directory (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). Each is generated from its own skill (`skills/orchestrate/SKILL.md`, `skills/compare/SKILL.md`, `skills/frugal/SKILL.md`) with OpenCode frontmatter and the same body, so the body has one source. They are generated copies, not symlinks: re-run the installer after editing a skill. The installer refuses to overwrite a command file it did not generate. Codex custom slash prompts are deprecated and live only under `~/.codex/prompts`, so this repo does not ship one.
+OpenCode keeps commands in a registry separate from skills, so `scripts/install.sh --agent opencode` also writes `orchestrate.md`, `compare.md`, `frugal.md`, `extract-voice.md` and `my-voice.md` under OpenCode's config directory (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). Each is generated from its own skill (`skills/orchestrate/SKILL.md`, `skills/compare/SKILL.md`, `skills/frugal/SKILL.md`) with OpenCode frontmatter and the same body, so the body has one source. They are generated copies, not symlinks: re-run the installer after editing a skill. The installer refuses to overwrite a command file it did not generate. Codex custom slash prompts are deprecated and live only under `~/.codex/prompts`, so this repo does not ship one.
 
 ## Native delegation routing
 
