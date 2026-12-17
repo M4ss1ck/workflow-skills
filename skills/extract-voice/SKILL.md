@@ -52,7 +52,7 @@ Test every low or medium hypothesis, and any high one that the stats contradict:
 - Each hypothesis gets 2 cards on different topics: mostly topics from the corpus (reworded, never copied), plus one topic the user never wrote about in each round.
 - Write the cards to `<profile>/deck/deck.json`: `{"title": "...", "cards": [{"id", "dimension", "topic", "prompt", "a", "b"}]}`, then check them with `voice-tool deck validate`.
 - Up to 4 cards: ask with the host's question tool (AskUserQuestion, OpenCode `question`), offering the options A, B, Neither, and Both fine, and put the two texts in the question. With no question tool, ask numbered questions inline.
-- More than 4 cards: `voice-tool deck serve <profile>/deck/deck.json` prints a local URL and writes `answers.json` after each card. Headless, or the user can't reach the port: run `voice-tool deck render`, they open the HTML file and paste back the JSON it gives them, and you save that as `answers.json`.
+- More than 4 cards: run `voice-tool deck serve <profile>/deck/deck.json` in the background (it blocks until Finish or 30 idle minutes). It prints a local URL and writes `answers.json` after each card. Headless, or the user can't reach the port: run `voice-tool deck render`, they open the HTML file and paste back the JSON it gives them, and you save that as `answers.json`.
 - Scoring: the same choice on both cards becomes a rule (say how strong). A split goes in as `varies`, with the corpus rate. For `neither`, ask for their own wording, and add it to `examples/` and the rule.
 - Stop when every hypothesis is settled or after 3 rounds, whichever comes first. Unsettled ones stay `varies`.
 
