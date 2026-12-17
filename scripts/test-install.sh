@@ -48,7 +48,7 @@ grep -q '^name: workflow-worker$' "$worker" \
 orchestrate_cmd="$tmp_home/.config/opencode/commands/orchestrate.md"
 compare_cmd="$tmp_home/.config/opencode/commands/compare.md"
 frugal_cmd="$tmp_home/.config/opencode/commands/frugal.md"
-for name in orchestrate compare frugal; do
+for name in orchestrate compare frugal extract-voice my-voice; do
   cmd="$tmp_home/.config/opencode/commands/$name.md"
   [ -f "$cmd" ] || { echo "FAIL  expected $cmd" >&2; exit 1; }
   grep -q '^description: .' "$cmd" \
@@ -96,7 +96,7 @@ PY
 done
 # rewriting on rerun keeps one frontmatter block and the marker
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent opencode >/dev/null
-for name in orchestrate compare frugal; do
+for name in orchestrate compare frugal extract-voice my-voice; do
   cmd="$tmp_home/.config/opencode/commands/$name.md"
   [ "$(sed -n '1p' "$cmd")" = "---" ] && [ "$(sed -n '4p' "$cmd")" = "---" ] \
     || { echo "FAIL  $cmd frontmatter duplicated on rerun" >&2; exit 1; }
@@ -105,12 +105,12 @@ done
 # user-authored commands with our names must survive an install untouched
 foreign_home="$tmp_root/foreign home"
 mkdir -p "$foreign_home/.config/opencode/commands"
-for name in orchestrate compare frugal; do
+for name in orchestrate compare frugal extract-voice my-voice; do
   printf 'user command\n' >"$foreign_home/.config/opencode/commands/$name.md"
 done
 out="$(HOME="$foreign_home" XDG_CONFIG_HOME="$foreign_home/.config" XDG_DATA_HOME="$foreign_home/.local/share" XDG_STATE_HOME="$foreign_home/.local/state" \
   "$repo_root/scripts/install.sh" --agent opencode --no-hooks 2>&1)"
-for name in orchestrate compare frugal; do
+for name in orchestrate compare frugal extract-voice my-voice; do
   [ "$(cat "$foreign_home/.config/opencode/commands/$name.md")" = "user command" ] \
     || { echo "FAIL  install overwrote a user-authored $name command" >&2; exit 1; }
   echo "$out" | grep -q "command  $name NOT installed" \
@@ -179,6 +179,11 @@ compare_bin="$tmp_home/.local/bin/model-compare"
 [ -L "$compare_bin" ] || fail "expected $compare_bin"
 [ "$(readlink "$compare_bin")" = "$compare_repo_script" ] \
   || fail "model-compare does not point at the checkout: $(readlink "$compare_bin")"
+voice_bin="$tmp_home/.local/bin/voice-tool"
+[ -L "$voice_bin" ] || fail "expected $voice_bin"
+[ "$(readlink "$voice_bin")" = "$repo_root/skills/extract-voice/scripts/voice.py" ] \
+  || fail "voice-tool does not point at the checkout: $(readlink "$voice_bin")"
+"$voice_bin" deck -h >/dev/null || fail "voice-tool does not run"
 
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex --copy >/dev/null
 if [ -L "$tmp_home/.agents/skills/report-changes" ]; then
@@ -221,6 +226,8 @@ grep -q 'Bash(opencode-delegate:\*)' "$tmp_home/.claude/settings.json" \
   || { echo "FAIL  claude settings.json missing opencode-delegate allow rule" >&2; exit 1; }
 grep -q 'Bash(model-compare:\*)' "$tmp_home/.claude/settings.json" \
   || { echo "FAIL  claude settings.json missing model-compare allow rule" >&2; exit 1; }
+grep -q 'Bash(voice-tool:\*)' "$tmp_home/.claude/settings.json" \
+  || { echo "FAIL  claude settings.json missing voice-tool allow rule" >&2; exit 1; }
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --subagent-permissions </dev/null >/dev/null
 count="$(grep -c 'Bash(bash .*opencode-subagent/scripts/delegate.sh' "$tmp_home/.claude/settings.json")"
 if [ "$count" -ne 1 ]; then
@@ -264,6 +271,7 @@ echo "$out" | grep -q '^link ' || { echo "FAIL  --doctor missing link line" >&2;
 echo "$out" | grep -q '^compare ' || { echo "FAIL  --doctor missing compare command line" >&2; exit 1; }
 echo "$out" | grep -q '^frugal ' || { echo "FAIL  --doctor missing frugal command line" >&2; exit 1; }
 echo "$out" | grep -q '^model-compare ' || { echo "FAIL  --doctor missing model-compare line" >&2; exit 1; }
+echo "$out" | grep -q '^voice-tool ' || { echo "FAIL  --doctor missing voice-tool line" >&2; exit 1; }
 
 # --doctor reports on the three CLIs and jq
 out="$("$repo_root/scripts/install.sh" --doctor)"

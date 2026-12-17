@@ -38,6 +38,8 @@ mod_mode="install"
 data_home="${XDG_DATA_HOME:-$HOME/.local/share}"
 runtime_dir="$data_home/workflow-skills/opencode-subagent"
 compare_dir="$data_home/workflow-skills/compare"
+# Not ".../voice": that directory holds the user's voice profiles.
+voice_dir="$data_home/workflow-skills/voice-tool"
 runtime_marker=".installed-by-workflow-skills"
 
 agent_names=(claude agents codex gemini antigravity opencode)
@@ -148,6 +150,11 @@ doctor() {
   else
     printf '%-10s none  model-compare not on PATH (run install.sh to add it)\n' "model-compare"
   fi
+  if command -v voice-tool >/dev/null 2>&1; then
+    printf '%-10s ok    %s\n' "voice-tool" "$(command -v voice-tool)"
+  else
+    printf '%-10s none  voice-tool not on PATH (run install.sh to add it)\n' "voice-tool"
+  fi
   local worker="$(opencode_config_dir)/agent/workflow-worker.md"
   if [ -e "$worker" ]; then
     printf '%-10s ok    %s\n' "worker" "$worker"
@@ -156,7 +163,7 @@ doctor() {
   fi
   local conf="${XDG_CONFIG_HOME:-$HOME/.config}/workflow-skills/subagents.conf"
   local name oc_command
-  for name in orchestrate compare frugal; do
+  for name in orchestrate compare frugal extract-voice my-voice; do
     oc_command="$(opencode_config_dir)/commands/$name.md"
     if [ -e "$oc_command" ]; then
       printf '%-10s ok    %s\n' "$name" "$oc_command"
@@ -274,6 +281,36 @@ install_compare_runtime() {
 }
 compare_conflict=0
 
+# extract-voice ships voice.py, used by both voice skills; same shape as compare.
+voice_entry() {
+  if [ "$mode" = "copy" ]; then
+    echo "$voice_dir/voice.py"
+  else
+    echo "$repo_root/skills/extract-voice/scripts/voice.py"
+  fi
+}
+
+install_voice_runtime() {
+  local src="$skills_src/extract-voice/scripts/voice.py"
+  local tmp
+
+  [ "$mode" = "copy" ] || return 0
+  [ -f "$src" ] || return 0
+  if [ -e "$voice_dir" ] && [ ! -e "$voice_dir/$runtime_marker" ]; then
+    echo "runtime  $voice_dir exists and was not installed by workflow-skills; leaving it alone" >&2
+    voice_conflict=1
+    return 0
+  fi
+  mkdir -p "$voice_dir"
+  tmp="$voice_dir/voice.py.tmp.$$"
+  cp "$src" "$tmp"
+  chmod 755 "$tmp"
+  : >"$voice_dir/$runtime_marker"
+  mv "$tmp" "$voice_dir/voice.py"
+  echo "runtime  voice-tool -> $voice_dir"
+}
+voice_conflict=0
+
 # One PATH command: a stable name pointing at a script that works from any cwd.
 # Returns non-zero when it installed nothing, so the caller can print the PATH
 # note only when at least one command landed.
@@ -310,10 +347,16 @@ install_compare_command() {
   install_path_command model-compare "$(compare_entry)" "$HOME/.local/bin/model-compare"
 }
 
+install_voice_command() {
+  [ "$voice_conflict" -eq 0 ] || return 1
+  install_path_command voice-tool "$(voice_entry)" "$HOME/.local/bin/voice-tool"
+}
+
 install_path_commands() {
   local bin_note=0
   if install_delegate_command; then bin_note=1; fi
   if install_compare_command; then bin_note=1; fi
+  if install_voice_command; then bin_note=1; fi
 
   [ "$bin_note" -eq 1 ] || return 0
   case ":$PATH:" in
@@ -337,6 +380,7 @@ rules = [
     f"Bash(bash {home}/.claude/skills/opencode-subagent/scripts/delegate.sh:*)",
     "Bash(opencode-delegate:*)",
     "Bash(model-compare:*)",
+    "Bash(voice-tool:*)",
 ]
 for rule in rules:
     if rule not in allow:
@@ -376,6 +420,7 @@ bash_rules = data.setdefault("permission", {}).setdefault("bash", {})
 bash_rules["*delegate.sh*"] = "allow"
 bash_rules["*opencode-delegate*"] = "allow"
 bash_rules["*model-compare*"] = "allow"
+bash_rules["*voice-tool*"] = "allow"
 with open(path, "w") as f:
     json.dump(data, f, indent=2)
     f.write("\n")
@@ -773,7 +818,7 @@ install_into() {
 # cannot drift silently. One skill failing does not stop the others.
 install_opencode_commands() {
   local name status=0
-  local opencode_commands=(orchestrate compare frugal)
+  local opencode_commands=(orchestrate compare frugal extract-voice my-voice)
 
   for name in "${opencode_commands[@]}"; do
     install_opencode_command "$name" || status=1
@@ -869,6 +914,7 @@ done
 
 install_runtime
 install_compare_runtime
+install_voice_runtime
 install_path_commands
 
 enforcing=0
