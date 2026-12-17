@@ -17,6 +17,8 @@ jobs:
         run: python3 scripts/test-routing.py
       - name: Test context-watch
         run: python3 scripts/test-context-watch.py
+      - name: Voice tests
+        run: python3 scripts/test-voice.py
       - name: Test subagent orchestration
         run: bash scripts/test-subagent-scripts.sh
       - name: Test compare helper
