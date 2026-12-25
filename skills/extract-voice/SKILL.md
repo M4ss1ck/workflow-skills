@@ -70,7 +70,7 @@ Test every low or medium hypothesis, and any high one that the stats contradict:
    "languages": {"es": {"banned": [...]}}, "channels": {"linkedin": {"max_words": 250}}}
   ```
   ````
-  Use only keys whose values the stats or the rounds support. Any key can be left out.
+  Use only keys whose values the stats or the rounds support. Any key can be left out. `banned` adds up across core, language and channel. To relax a ban in one channel, list the phrase under that channel's `warn` (`"email": {"warn": ["creo que"]}`): lint then prints a WARN there and still errors everywhere else.
 - **examples/**: the 3 to 6 best samples per channel, each passed through `voice-tool clean`. Never put raw corpus files in examples/.
 - Mark rules the user dictated with `<!-- manual -->`.
 - Show the user both files and get their corrections before step 7.
