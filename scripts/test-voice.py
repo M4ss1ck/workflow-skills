@@ -109,6 +109,40 @@ class Lint(Base):
         self.assertIn("sentence over 8", joined)
         self.assertTrue(any("delve" in w for w in warnings))
 
+    def test_channel_warn_downgrades_ban(self):
+        style = self.write("STYLE.md", """```voice-rules
+{"banned": ["synergy"], "languages": {"es": {"banned": ["creo que"]}},
+ "channels": {"email": {"warn": ["Creo que"]}, "linkedin": {"max_words": 9}}}
+```
+""")
+        draft = self.write("d.txt", "Creo que el enlace no funciona.")
+        code, out = run(["lint", draft, "--style", style, "--lang", "es", "--channel", "email"])
+        self.assertEqual(code, 0)
+        self.assertIn("WARN", out)
+        self.assertIn("creo que", out.lower())
+        self.assertEqual(out.lower().count("creo que"), 1)
+        for other in (["--channel", "linkedin"], []):
+            self.assertEqual(run(["lint", draft, "--style", style, "--lang", "es"] + other)[0], 1)
+        bad = self.write("b.txt", "pure synergy.")
+        self.assertEqual(run(["lint", bad, "--style", style, "--channel", "email"])[0], 1)
+
+    def test_channel_ban_beats_language_warn(self):
+        style = self.write("STYLE.md", """```voice-rules
+{"languages": {"en": {"warn": ["I think"]}}, "channels": {"linkedin": {"banned": ["I think"]}}}
+```
+""")
+        r = voice.load_rules(style, channel="linkedin", lang="en")
+        self.assertEqual((r["banned"], r["warn"]), (["I think"], []))
+        self.assertEqual(voice.load_rules(style, lang="en")["warn"], ["I think"])
+
+    def test_warn_wins_within_core(self):
+        style = self.write("STYLE.md", """```voice-rules
+{"banned": ["synergy", "leverage"], "warn": ["Synergy"]}
+```
+""")
+        r = voice.load_rules(style)
+        self.assertEqual((r["banned"], r["warn"]), (["leverage"], ["Synergy"]))
+
     def test_word_boundary(self):
         errors, _ = voice.lint_text("synergyx is fine", {"banned": ["synergy"]})
         self.assertEqual(errors, [])

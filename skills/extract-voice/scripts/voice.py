@@ -195,19 +195,28 @@ AI_TELLS = [
 ]
 
 
+def without(phrases, removed):
+    gone = {p.lower() for p in removed}
+    return [p for p in phrases if p.lower() not in gone]
+
+
 def load_rules(style_path, channel=None, lang=None):
+    """Merge core, then language, then channel. `banned` and `warn` accumulate, and a
+    narrower scope moves a phrase from one list to the other (`warn` wins within a scope)."""
     with open(style_path, encoding="utf-8") as f:
         m = RULES_RE.search(f.read())
     if not m:
         raise ValueError(f"{style_path} has no ```voice-rules block")
     data = json.loads(m.group(1))
-    rules = {k: v for k, v in data.items() if k not in ("languages", "channels")}
-    for scope, key in (("languages", lang), ("channels", channel)):
-        if key and key in data.get(scope, {}):
-            over = data[scope][key]
-            banned = rules.get("banned", []) + over.get("banned", [])
-            rules.update(over)
-            rules["banned"] = banned
+    core = {k: v for k, v in data.items() if k not in ("languages", "channels")}
+    scopes = [core, data.get("languages", {}).get(lang, {}), data.get("channels", {}).get(channel, {})]
+    rules, banned, warned = {}, [], []
+    for scope in scopes:
+        ban, warn = scope.get("banned", []), scope.get("warn", [])
+        banned = without(banned + ban, warn)
+        warned = without(warned, ban + warn) + warn
+        rules.update(scope)
+    rules["banned"], rules["warn"] = banned, warned
     return rules
 
 
@@ -225,6 +234,10 @@ def lint_text(text, rules):
         hits = find_phrase(lines, phrase)
         if hits:
             errors.append(f"banned phrase {phrase!r} on line(s) {hits}")
+    for phrase in rules.get("warn", []):
+        hits = find_phrase(lines, phrase)
+        if hits:
+            warnings.append(f"phrase to justify {phrase!r} on line(s) {hits}")
     if rules.get("check_ai_tells", True):
         for phrase in AI_TELLS:
             hits = find_phrase(lines, phrase)
