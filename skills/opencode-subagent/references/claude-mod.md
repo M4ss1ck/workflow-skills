@@ -9,8 +9,7 @@ Run `/opencode-setup` in a Claude Code session. It prints one line per prerequis
 - the mod loaded (the command only exists when it did);
 - the Claude Code version against the tested minimum (`MIN_CLAUDE` in `register.js`), `OLD` when below;
 - `opencode-delegate` on PATH, with the install fix when missing;
-- the effective delegation policy and the worker and research models, with where each is set;
-- the routing hooks registered in Claude Code settings, and any missing events (`opencode-delegate route doctor` for details).
+- the effective delegation policy and the worker and research models, with where each is set.
 
 ## Auto mode hand-back
 

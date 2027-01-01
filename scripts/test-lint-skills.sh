@@ -74,4 +74,10 @@ if grep -q 'lint-test-nested' /tmp/workflow-skills-lint-test.out; then
   exit 1
 fi
 
+# A pinned version stops GitHub plugin installs from receiving new commits.
+if grep -n '"version"' "$repo_root/.claude-plugin/plugin.json" "$repo_root/.claude-plugin/marketplace.json" >&2; then
+  echo "FAIL  the Claude plugin manifests must not set a version" >&2
+  exit 1
+fi
+
 echo "Lint tests passed."

@@ -11,7 +11,7 @@
 #   scripts/install.sh --list-agents
 #   scripts/install.sh --subagent-permissions  # also pre-authorize subagent delegation (consent)
 #   scripts/install.sh --doctor    # check for claude/codex/opencode/jq on PATH
-#   scripts/install.sh --no-hooks  # skip every hook: delegation routing and context-watch
+#   scripts/install.sh --no-hooks  # skip every hook (today: context-watch)
 #   scripts/install.sh --no-context-watch  # skip only the context-watch hook (claude)
 #   scripts/install.sh --remove-hooks --agent NAME  # remove only the hooks this installer added (claude: and the opencode-mod plugin)
 #   scripts/install.sh --remove-context-watch  # remove only the context-watch hook
@@ -19,9 +19,9 @@
 #   scripts/install.sh --remove-mod  # remove only the opencode-mod plugin link
 #
 # Symlinks are the default so edits in this repo take effect immediately.
-# Selecting claude or codex also registers the delegation routing hooks;
-# selecting claude also registers the context-watch hook and links the
+# Selecting claude also registers the context-watch hook and links the
 # opencode-mod plugin (opencode-worker and opencode-researcher subagent types).
+# Selecting claude or codex deletes the routing hooks an older version added.
 set -euo pipefail
 
 repo_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -194,17 +194,19 @@ doctor() {
     printf '%-10s ok    %s (a copy; re-run install.sh --copy after updating the checkout)\n' "mod" "$mod"
   elif [ -L "$mod" ]; then
     printf '%-10s WARN  %s is a broken link to %s (re-run install.sh)\n' "mod" "$mod" "$(readlink "$mod")"
-  elif plugin_registered claude opencode-mod; then
+  elif plugin_registered opencode-mod; then
     printf '%-10s ok    opencode-mod installed from a marketplace (a cached copy)\n' "mod"
   else
     printf '%-10s none  opencode-mod is not installed: no opencode-worker / opencode-researcher types (run install.sh)\n' "mod"
   fi
-  if command -v opencode-delegate >/dev/null 2>&1 && opencode-delegate route identity >/dev/null 2>&1; then
-    printf '%-10s\n' "routing"
-    opencode-delegate route doctor 2>&1 | sed 's/^/           /' || true
-  else
-    printf '%-10s none  opencode-delegate on PATH has no routing (re-run install.sh)\n' "routing"
-  fi
+  local host old_plugin
+  for host in claude codex; do
+    if has_routing_hooks "$host"; then
+      printf '%-10s WARN  %s still has the removed routing hooks (run install.sh --agent %s)\n' "hooks" "$(hooks_file_for "$host")" "$host"
+    fi
+    old_plugin="$(old_router_plugin "$host")"
+    [ -z "$old_plugin" ] || printf '%-10s WARN  %s: %s\n' "hooks" "$host" "$old_plugin"
+  done
 }
 
 # Agents reach delegate.sh from whatever cwd they happen to be in, and guessing
@@ -428,30 +430,19 @@ PY
   echo "opencode: delegate.sh bash permission written to $(opencode_config_dir)/opencode.json"
 }
 
-# Native delegation routing hooks. Each owned handler carries the marker
-# comment, so reruns replace exactly our entries and removal never touches
-# anyone else's hooks. Commands use absolute interpreter and entry paths: a
-# host's hook environment need not have ~/.local/bin or python3 on PATH.
-hooks_marker="workflow-skills-routing"
-hook_shim="$data_home/workflow-skills/route-hook-shim.sh"
+# Hooks this installer owns. Each handler ends with a marker comment, so reruns
+# replace exactly our entries and removal never touches anyone else's hooks.
+# Commands use absolute interpreter and entry paths: a host's hook environment
+# need not have ~/.local/bin or python3 on PATH.
+#
+# The native-delegation router is gone; its marker and shim path stay only so
+# installs and removals can delete what an older version registered.
+routing_marker="workflow-skills-routing"
+routing_shim="$data_home/workflow-skills/route-hook-shim.sh"
 
-install_hook_shim() {
-  mkdir -p "$(dirname "$hook_shim")"
-  cp "$skills_src/opencode-subagent/scripts/route-hook-shim.sh" "$hook_shim.tmp.$$"
-  chmod 755 "$hook_shim.tmp.$$"
-  mv "$hook_shim.tmp.$$" "$hook_shim"
-}
-
-plugin_registered() {  # HOST [PLUGIN]
-  local plugin="${2:-workflow-skills}"
-  case "$1" in
-    claude)
-      local installed="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json"
-      [ -f "$installed" ] && grep -q "\"$plugin@" "$installed" ;;
-    codex)
-      [ -f "$HOME/.codex/config.toml" ] \
-        && grep -q '^\[plugins\."workflow-skills@' "$HOME/.codex/config.toml" ;;
-  esac
+plugin_registered() {  # PLUGIN: installed in Claude Code from a marketplace
+  local installed="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json"
+  [ -f "$installed" ] && grep -q "\"$1@" "$installed"
 }
 
 hooks_file_for() {
@@ -461,18 +452,44 @@ hooks_file_for() {
   esac
 }
 
-# merge_hooks HOST ACTION PYTHON [ENTRY [MARKER TEMPLATE SHIM]]: the last three
-# default to the routing hooks (each host's plugin hook file, so a local install
-# registers the same events as the plugin); context-watch passes its own.
+has_routing_hooks() {  # HOST
+  # The closing quote makes this the end of a JSON string, as merge_hooks checks.
+  grep -qs "# $routing_marker\"" "$(hooks_file_for "$1")"
+}
+
+# An installed workflow-skills plugin from before the router was removed carries
+# its own hooks and keeps blocking native subagents. Only updating it helps.
+# Prints what to do, or nothing.
+old_router_plugin() {  # HOST
+  local shim="skills/opencode-subagent/scripts/route-hook-shim.sh" name path
+  case "$1" in
+    claude)
+      local installed="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/plugins/installed_plugins.json"
+      plugin_registered workflow-skills || return 0
+      name="$(grep -o '"workflow-skills@[^"]*"' "$installed" | head -1 | tr -d '"')"
+      while IFS= read -r path; do
+        if [ -f "$path/$shim" ]; then
+          echo "the installed plugin $name still blocks native subagents; update it: claude plugin marketplace update ${name#*@} && claude plugin update $name"
+          return 0
+        fi
+      done < <(grep -o '"installPath": *"[^"]*"' "$installed" | sed 's/^"installPath": *"//; s/"$//') ;;
+    codex)
+      grep -qs '^\[plugins\."workflow-skills@' "$HOME/.codex/config.toml" || return 0
+      if [ -n "$(find "$HOME/.codex/plugins" -path "*/$shim" -print 2>/dev/null)" ]; then
+        echo "an installed workflow-skills plugin still carries the removed routing hooks; update it in Codex"
+      fi ;;
+  esac
+}
+
+# merge_hooks HOST ACTION PYTHON MARKER [ENTRY TEMPLATE SHIM]: drop the entries
+# carrying MARKER, then, for `install`, add TEMPLATE's events running SHIM ENTRY.
 merge_hooks() {
-  local host="$1" action="$2" python="$3" entry="${4:-}" routing_template="$repo_root/hooks/hooks.json"
-  [ "$host" = codex ] && routing_template="$repo_root/hooks/codex-hooks.json"
-  local marker="${5:-$hooks_marker}" template="${6:-$routing_template}" shim="${7:-$hook_shim}"
+  local host="$1" action="$2" python="$3" marker="$4" entry="${5:-}" template="${6:-}" shim="${7:-}"
   local bash_path
   bash_path="$(command -v bash)"
-  "$python" - "$(hooks_file_for "$host")" "$action" "$host" "$marker" "$python" "$bash_path" "$entry" "$template" "$shim" "$cw_marker" <<'PY'
+  "$python" - "$(hooks_file_for "$host")" "$action" "$marker" "$python" "$bash_path" "$entry" "$template" "$shim" <<'PY'
 import json, os, shlex, stat, sys
-path, action, host, marker, python, bash, entry, template, shim, cw_marker = sys.argv[1:]
+path, action, marker, python, bash, entry, template, shim = sys.argv[1:]
 data = {}
 if os.path.exists(path):
     with open(path) as f:
@@ -495,12 +512,8 @@ for event in list(hooks):
 if action == "install":
     with open(template) as f:
         shipped = json.load(f)["hooks"]
-    if marker == cw_marker:
-        command = (f"CONTEXT_WATCH_PYTHON={shlex.quote(python)} {shlex.quote(bash)} {shlex.quote(shim)} "
-                   f"{shlex.quote(entry)} # {marker}")
-    else:
-        command = (f"OPENCODE_DELEGATE_PYTHON={shlex.quote(python)} {shlex.quote(bash)} {shlex.quote(shim)} "
-                   f"{shlex.quote(entry)} {host} # {marker}")
+    command = (f"CONTEXT_WATCH_PYTHON={shlex.quote(python)} {shlex.quote(bash)} {shlex.quote(shim)} "
+               f"{shlex.quote(entry)} # {marker}")
     for event, groups in shipped.items():
         for group in groups:
             handlers = [dict(h, command=command) for h in group["hooks"]]
@@ -526,53 +539,30 @@ print(removed)
 PY
 }
 
-install_hooks() {
-  local host="$1" python entry result
-  if [ "$hooks_mode" = "skip" ]; then
-    echo "hooks    $host: skipped (--no-hooks); native delegation is not routed"
-    return 0
-  fi
-  if plugin_registered "$host"; then
-    echo "hooks    $host: the workflow-skills plugin is installed and ships these hooks; not adding a duplicate local registration"
-    if [ "$host" = "codex" ]; then
-      echo "hooks    codex: WARNING: plugin-bundled routing hooks are not verified on Codex; enforcement is unverified until opencode-delegate route doctor shows active-observed" >&2
+# Delete the routing hooks an older version registered. Prints nothing when there
+# are none, so a settings file we never touched is not even parsed.
+retire_routing_hooks() {
+  local host="$1" python result old_plugin
+  old_plugin="$(old_router_plugin "$host")"
+  [ -z "$old_plugin" ] || echo "hooks    $host: WARNING: $old_plugin" >&2
+  if has_routing_hooks "$host"; then
+    python="$(command -v python3 || true)"
+    if [ -z "$python" ]; then
+      echo "hooks    $host: the removed routing hooks are still in $(hooks_file_for "$host"): python3 is required to delete them" >&2
+      return 1
     fi
-    return 0
+    if ! result="$(merge_hooks "$host" remove "$python" "$routing_marker")"; then
+      echo "hooks    $host: could not delete the removed routing hooks from $(hooks_file_for "$host"); nothing was changed" >&2
+      return 1
+    fi
+    [ "$result" = "none" ] \
+      || echo "hooks    $host: deleted $result leftover routing hook entries from $(hooks_file_for "$host"); native subagents are no longer gated; start a new session"
   fi
-  python="$(command -v python3 || true)"
-  if [ -z "$python" ]; then
-    echo "hooks    $host: NOT installed: python3 is required for delegation routing" >&2
-    return 0
-  fi
-  if [ "$runtime_conflict" -ne 0 ]; then
-    echo "hooks    $host: NOT installed: resolve the runtime conflict above first" >&2
-    return 0
-  fi
-  entry="$(delegate_entry)"
-  install_hook_shim
-  result="$(merge_hooks "$host" install "$python" "$entry")"
-  echo "hooks    $host: routing hooks -> $(hooks_file_for "$host") (replaced $result earlier entries)"
-  case "$host" in
-    claude) echo "hooks    claude: start a new Claude Code session to load them; check with: opencode-delegate route doctor" ;;
-    codex)  echo "hooks    codex: Codex skips new hooks until you trust them: run /hooks in Codex and trust the workflow-skills routing entries" ;;
-  esac
+  # Shared by both hosts: keep it while either still runs it.
+  has_routing_hooks claude || has_routing_hooks codex || rm -f "$routing_shim"
 }
 
-remove_hooks() {
-  local host="$1" python result
-  python="$(command -v python3 || true)"
-  [ -n "$python" ] || { echo "hooks    $host: python3 is required to edit $(hooks_file_for "$host")" >&2; return 1; }
-  [ -f "$(hooks_file_for "$host")" ] || { echo "hooks    $host: nothing to remove"; return 0; }
-  result="$(merge_hooks "$host" remove "$python")"
-  if [ "$result" = "none" ]; then
-    echo "hooks    $host: nothing to remove"
-  else
-    echo "hooks    $host: removed $result routing hook entries from $(hooks_file_for "$host"); start a new session"
-  fi
-}
-
-# The context-watch hook (claude only). Same ownership scheme as the routing
-# hooks, under its own marker, so either can be installed or removed alone.
+# The context-watch hook (claude only), owned through its own marker.
 # Symlink mode runs the checkout's core through an owned shim copy (the shim
 # turns a vanished checkout into silence); copy mode runs an owned core copy.
 cw_marker="workflow-skills-context-watch"
@@ -586,7 +576,7 @@ install_context_watch() {
     echo "hooks    claude: context-watch skipped; no context-size warnings"
     return 0
   fi
-  if plugin_registered claude context-watch; then
+  if plugin_registered context-watch; then
     echo "hooks    claude: the context-watch plugin is installed and ships this hook; not adding a duplicate local registration"
     remove_context_watch >/dev/null || true
     return 0
@@ -613,7 +603,7 @@ install_context_watch() {
     rm -rf "$cw_runtime"                # a stale copy from an earlier --copy install
     entry="$src/context_watch.py"
   fi
-  result="$(merge_hooks claude install "$python" "$entry" "$cw_marker" "$cw_template" "$cw_shim")"
+  result="$(merge_hooks claude install "$python" "$cw_marker" "$entry" "$cw_template" "$cw_shim")"
   echo "hooks    claude: context-watch -> $(hooks_file_for claude) (replaced $result earlier entries)"
   echo "hooks    claude: context-watch has Claude stop past 200k tokens (at once past 400k) and hand you a prompt for a new session; tune or disable in ${XDG_CONFIG_HOME:-~/.config}/workflow-skills/context-watch.conf, or re-run with --no-context-watch"
 }
@@ -622,8 +612,7 @@ install_context_watch() {
 # an owned copy) at ~/.claude/skills/opencode-mod, which Claude Code loads as
 # opencode-mod@skills-dir in new sessions. A link runs the checkout itself, so
 # edits apply without reinstalling, and the mod's engine resolves to this same
-# checkout's delegate.sh. Never a plugin install: that would be a cached copy
-# and would not change the routing hooks this installer already owns.
+# checkout's delegate.sh. Never a plugin install: that would be a cached copy.
 mod_src="$repo_root/plugins/opencode-mod"
 
 mod_dest() {
@@ -652,7 +641,7 @@ install_claude_mod() {
     echo "mod      claude: opencode-mod skipped; no opencode-worker / opencode-researcher subagent types"
     return 0
   fi
-  if plugin_registered claude opencode-mod; then
+  if plugin_registered opencode-mod; then
     echo "mod      claude: the opencode-mod plugin is installed from a marketplace; not adding a second copy"
     if mod_owned "$dest"; then rm -rf "$dest"; fi
     return 0
@@ -697,7 +686,10 @@ remove_context_watch() {
   python="$(command -v python3 || true)"
   [ -n "$python" ] || { echo "hooks    claude: python3 is required to edit $(hooks_file_for claude)" >&2; return 1; }
   [ -f "$(hooks_file_for claude)" ] || { echo "hooks    claude: no context-watch hook to remove"; return 0; }
-  result="$(merge_hooks claude remove "$python" "" "$cw_marker" "$cw_template" "$cw_shim")"
+  if ! result="$(merge_hooks claude remove "$python" "$cw_marker")"; then
+    echo "hooks    claude: could not edit $(hooks_file_for claude); nothing was removed from it" >&2
+    return 1
+  fi
   if [ "$result" = "none" ]; then
     echo "hooks    claude: no context-watch hook to remove"
   else
@@ -776,7 +768,7 @@ if [ "$hooks_mode" = "remove" ] || [ "$context_watch_mode" = "remove" ] || [ "$m
   status=0
   for host in ${selected_hosts[@]+"${selected_hosts[@]}"}; do
     if [ "$hooks_mode" = "remove" ]; then
-      case "$host" in claude|codex) remove_hooks "$host" || status=1 ;; esac
+      case "$host" in claude|codex) retire_routing_hooks "$host" || status=1 ;; esac
     fi
     if [ "$host" = claude ] && { [ "$hooks_mode" = "remove" ] || [ "$context_watch_mode" = "remove" ]; }; then
       remove_context_watch || status=1
@@ -917,23 +909,22 @@ install_compare_runtime
 install_voice_runtime
 install_path_commands
 
-enforcing=0
 for host in ${selected_hosts[@]+"${selected_hosts[@]}"}; do
   case "$host" in
     opencode)
       install_opencode_agents
       install_opencode_commands
       ;;
-    claude|codex) install_hooks "$host"; enforcing=1 ;;
+    # Also under --no-hooks: this only deletes. A failure here is reported and the
+    # install goes on (for claude, context-watch below still stops on a settings
+    # file it cannot parse).
+    claude|codex) retire_routing_hooks "$host" || true ;;
   esac
   if [ "$host" = claude ]; then
     install_context_watch
     install_claude_mod
   fi
 done
-if [ "$enforcing" -eq 0 ]; then
-  echo "hooks    native delegation routing is enforced only for --agent claude or --agent codex; not available for these targets"
-fi
 
 maybe_setup_permissions() {
   local host="$1"

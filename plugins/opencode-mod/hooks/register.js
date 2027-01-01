@@ -22,8 +22,8 @@
 // so Claude Code's auto-mode review sees model output; only a character-exact copy is used, and
 // any other reply, a failed call, or a report over HANDBACK_MAX characters falls back to the
 // report the mod says itself. No model is called in any other mode.
-// Setup: /opencode-setup reports the mod, Claude Code version, opencode-delegate, policy, models
-// and routing hooks in one place.
+// Setup: /opencode-setup reports the mod, Claude Code version, opencode-delegate, policy and
+// models in one place.
 //
 // Failure isolation: every hook falls back to next(e) for anything that is not one of these
 // subagents; for one of them, an error ends the turn with an error report.
@@ -389,10 +389,10 @@ export function compareVersions(a, b) {
 
 /**
  * The setup report from already-gathered facts (pure, for tests):
- * { version, delegatePath, config, doctor } where config is `config --json`, doctor is
- * `route doctor --json`, each undefined when it could not be read.
+ * { version, delegatePath, config } where config is `config --json`, each undefined when it
+ * could not be read.
  */
-export function setupReport({ version, delegatePath: onPath, engine, config, doctor }) {
+export function setupReport({ version, delegatePath: onPath, engine, config }) {
   const ok = b => (b ? 'ok  ' : 'MISSING')
   const lines = ['opencode-mod setup', `${ok(true)} mod loaded (opencode-worker, opencode-researcher registered)`]
   const cmp = version ? compareVersions(version, MIN_CLAUDE) : NaN
@@ -411,12 +411,6 @@ export function setupReport({ version, delegatePath: onPath, engine, config, doc
   } else {
     lines.push(`${ok(false)} policy and models unreadable: run opencode-delegate config`)
   }
-  const host = doctor && doctor.hosts && doctor.hosts.claude
-  const regs = (host && host.registrations) || []
-  const missing = regs.flatMap(r => r.missing_events || [])
-  if (!doctor) lines.push(`${ok(false)} routing hooks unknown: run opencode-delegate route doctor`)
-  else if (regs.length === 0) lines.push(`     routing hooks: none in settings (the workflow-skills plugin's hooks.json applies while it is enabled)`)
-  else lines.push(`${missing.length ? 'PART' : 'ok  '} routing hooks registered in ${regs.map(r => r.path).join(', ')}${missing.length ? `; missing ${missing.join(', ')}` : ''}`)
   return lines.join('\n')
 }
 
@@ -424,13 +418,12 @@ async function gatherSetup($, cwd) {
   const run = argv => $.process.run(argv, { timeoutMs: 30_000 }).then(r => (r && r.exitCode === 0 ? r.stdout : undefined), () => undefined)
   const json = s => { try { return s ? JSON.parse(s) : undefined } catch { return undefined } }
   const d = await delegatePath($).catch(() => undefined)
-  const [version, onPath, config, doctor] = await Promise.all([
+  const [version, onPath, config] = await Promise.all([
     run(['claude', '--version']),
     run(['bash', '-c', 'command -v opencode-delegate']),
     d ? run(['bash', d, 'config', '--json', ...(cwd ? ['--cwd', cwd] : [])]).then(json) : undefined,
-    d ? run(['bash', d, 'route', 'doctor', '--json']).then(json) : undefined,
   ])
-  return { version, delegatePath: onPath, engine: d, config, doctor }
+  return { version, delegatePath: onPath, engine: d, config }
 }
 
 export function register(on) {

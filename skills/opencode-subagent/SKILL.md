@@ -1,6 +1,6 @@
 ---
 name: opencode-subagent
-description: 'Delegate bounded, mechanically verifiable implementation to a cheap OpenCode worker, or research and review to a read-only OpenCode researcher with web access, then verify the result yourself. Use when the user asks to delegate to OpenCode or runs /opencode-subagent; under delegation_policy=auto, before a long read/edit/test loop on settled work; before creating or messaging a native subagent (Agent, SendMessage, spawn_agent, followup_task); and when an opencode-subagent routing hook denies one.'
+description: 'Delegate bounded, mechanically verifiable implementation to a cheap OpenCode worker, or research and review to a read-only OpenCode researcher with web access, then verify the result yourself. Use when the user asks to delegate to OpenCode or runs /opencode-subagent; or, only under delegation_policy=auto, before a long read/edit/test loop on settled work.'
 argument-hint: 'Required: the task to delegate. Optional: model as provider/model (defaults to the configured worker model).'
 ---
 
@@ -18,7 +18,6 @@ Load one only when its branch comes up:
 
 | File | When |
 |---|---|
-| [references/routing.md](references/routing.md) | A routing hook denied a native call, or you are recording a routing decision (flags, routes, read-only agents, rules) |
 | [references/operations.md](references/operations.md) | You need a command, option or exit code not shown below, or the `--json` field meanings |
 | [references/recovery.md](references/recovery.md) | Picking up Tasks from another session, a crash, `recover`, or state paths and retention |
 | [references/agents-and-config.md](references/agents-and-config.md) | Worker or researcher permissions, `subagents.conf` keys, model resolution |
@@ -49,17 +48,15 @@ Required: known scope and decided architecture. Strongly preferred: success chec
 
 ## Delegation policy
 
-`opencode-delegate policy` reports it; `opencode-delegate policy <value>` changes it. It governs OpenCode delegation and the native routing gate. `off` disables OpenCode and stops gating native calls.
+`opencode-delegate policy` reports it; `opencode-delegate policy <value>` changes it. It governs OpenCode only: the host's native subagents are never gated.
 
 | Policy | Meaning |
 |---|---|
-| `off` | OpenCode is disabled: the wrapper refuses to launch. Native subagents run ungated. |
+| `off` | OpenCode is disabled: the wrapper refuses to launch. |
 | `explicit` | Delegate only when the user or a calling workflow asks; their request is sufficient authorization. **Default.** |
 | `auto` | You may delegate eligible mechanical work unasked; say in one line what and why. |
 
 `opencode-delegate config` shows the effective config for the current directory and which file each value came from. A repo can override it in `.workflow-skills/subagents.conf`; edit that file only when the user asks.
-
-With the routing hooks installed, a native call that creates an agent or gives one more work is denied until you record a routing decision. The denial prints the command to run. Follow [references/routing.md](references/routing.md) for it; never retry in a loop or route around the hook.
 
 ## Research and review
 
@@ -72,7 +69,7 @@ opencode-delegate wait TASK
 
 Findings come first in its report, then the `STATUS` block. Its model is `OPENCODE_SUBAGENT_RESEARCH_MODEL`, else the worker model. A Task keeps its role for life.
 
-A review is never done by its author. Under policy `off` the independent reviewer is a native subagent. If no review can be delegated (routing broken, no model, OpenCode failing), tell the user that no independent review ran.
+A review is never done by its author. Under policy `off` the independent reviewer is a native subagent. If no review can be delegated (no model, OpenCode failing), tell the user that no independent review ran.
 
 ## Lifecycle
 

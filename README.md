@@ -70,8 +70,8 @@ scripts/install.sh --all            # every known target
 scripts/install.sh --copy           # copy instead of symlink
 scripts/install.sh --dir PATH       # custom skills directory
 scripts/install.sh --list-agents
-scripts/install.sh --doctor         # check CLIs, the worker, /orchestrate, /compare, /frugal, the voice commands, model-compare, voice-tool, and routing
-scripts/install.sh --no-hooks       # skip every hook (delegation routing and context-watch)
+scripts/install.sh --doctor         # check CLIs, the worker, /orchestrate, /compare, /frugal, the voice commands, model-compare, voice-tool, and leftover routing hooks
+scripts/install.sh --no-hooks       # skip every hook (today: context-watch)
 scripts/install.sh --no-context-watch               # skip only the context-watch hook
 scripts/install.sh --remove-hooks --agent claude   # remove only the hooks and the opencode-mod plugin it added
 scripts/install.sh --remove-context-watch          # remove only the context-watch hook
@@ -79,40 +79,17 @@ scripts/install.sh --no-mod                        # skip the opencode-mod Claud
 scripts/install.sh --remove-mod                    # remove only the opencode-mod plugin it added
 ```
 
-`--copy` installs one self-contained `opencode-subagent` runtime under `${XDG_DATA_HOME:-~/.local/share}/workflow-skills/`, so the `opencode-delegate` command and the hooks keep working after the clone is moved or deleted. Symlink mode runs the clone directly.
+`--copy` installs one self-contained `opencode-subagent` runtime under `${XDG_DATA_HOME:-~/.local/share}/workflow-skills/`, so the `opencode-delegate` command keeps working after the clone is moved or deleted. Symlink mode runs the clone directly.
 
 For Claude Code, the same run also sets up the `opencode-mod` plugin (OpenCode workers as the native subagent types `opencode-mod:opencode-worker` and `opencode-mod:opencode-researcher`): it links `plugins/opencode-mod` to `~/.claude/skills/opencode-mod` (under `CLAUDE_CONFIG_DIR` when set), which Claude Code loads on its own from the next session, live from the clone. `--copy` copies it instead. If `opencode-mod@workflow-skills` is installed from the marketplace, the installer leaves the mod to it. `--doctor` reports which one is active.
+
+OpenCode runs only when you ask for it, or unasked under `opencode-delegate policy auto`. Earlier versions also installed hooks that blocked native subagents until a routing decision was recorded. They are gone: run `scripts/install.sh --agent claude` (or `codex`) once to delete the old entries from your settings. With a symlink install they stop blocking as soon as the clone is updated; with `--copy`, re-run the installer with `--copy`, and with the workflow-skills plugin, update the plugin, because both keep blocking until then. The router's old records (audit log and quoted prompts) stay in `${XDG_STATE_HOME:-~/.local/state}/workflow-skills/routing/`, which nothing reads any more and you can delete. A plugin does not put `opencode-delegate` on PATH; the installer does.
 
 ## Slash commands
 
 The skill is the portable core: Claude Code loads `skills/<name>/SKILL.md` and exposes it as `/<name>`, and Codex loads the same skill and invokes it as `$orchestrate` or through `/skills`. The Claude Code plugin namespaces it as `/workflow-skills:orchestrate`.
 
 OpenCode keeps commands in a registry separate from skills, so `scripts/install.sh --agent opencode` also writes `orchestrate.md`, `compare.md`, `frugal.md`, `extract-voice.md` and `my-voice.md` under OpenCode's config directory (`OPENCODE_CONFIG_DIR`, else `$XDG_CONFIG_HOME/opencode`, else `~/.config/opencode`). Each is generated from its own skill (`skills/orchestrate/SKILL.md`, `skills/compare/SKILL.md`, `skills/frugal/SKILL.md`) with OpenCode frontmatter and the same body, so the body has one source. They are generated copies, not symlinks: re-run the installer after editing a skill. The installer refuses to overwrite a command file it did not generate. Codex custom slash prompts are deprecated and live only under `~/.codex/prompts`, so this repo does not ship one.
-
-## Native delegation routing
-
-`opencode-subagent` ships hooks that make the supervisor go through the delegation policy before it starts or messages a **native** subagent. Without a recorded routing decision, the native call is denied and becomes a proposal. The supervisor records the facts (`opencode-delegate route record`), the router computes the route from them and the policy (`native`, `opencode`, `local`, `clarify`), and only a `native` route lets the next matching call through, once. That call runs the proposal exactly as first submitted. The procedure is in [the routing reference](skills/opencode-subagent/references/routing.md).
-
-| Host | Status | Intercepted calls |
-|------|--------|-------------------|
-| Claude Code 2.1.270 | Verified live: create denied, continuation denied, allowed control, grant replay | `Agent`, `Task`, `SendMessage` |
-| Codex CLI 0.151.0, local hooks | Verified live: create denied, continuation denied, allowed control. Grant replay (`updatedInput`) not yet verified | `collaborationspawn_agent`, `collaborationfollowup_task`, plus documented aliases |
-| Codex plugin hooks | Not verified (Codex documents `hooks/hooks.json` for plugins; no live run yet) | same |
-| Other hosts, skill-only installs (`--dir`, `npx skills`) | Not enforced | none |
-
-Activation:
-
-- **Local installer:** `scripts/install.sh --agent claude` or `--agent codex` registers the hooks in `~/.claude/settings.json` or `~/.codex/hooks.json` (following a symlinked settings file), using absolute paths for `bash` and `python3`. The hooks run through an owned shim in `${XDG_DATA_HOME:-~/.local/share}/workflow-skills/`: if the entry point breaks (the clone switched to a branch without routing, a moved install), delegation calls are denied and user prompts are not blocked. Unrelated settings and hooks are preserved and reruns replace only these entries. If the workflow-skills plugin is installed, the installer leaves hook registration to the plugin.
-- **Plugins:** the Claude Code plugin loads `hooks/hooks.json` (verified live with `--plugin-dir`). The Codex manifest selects `hooks/codex-hooks.json`, which is identical except for `${PLUGIN_ROOT}` and the `codex` host. That path is unverified, and the installer warns when it finds the Codex plugin. Plugin hooks go through the same `route-hook-shim.sh`, from the plugin root, so a broken entry point never blocks a user prompt. If the shim itself is missing (a checkout on a branch from before it existed), the host fails open: the prompt runs and delegation is not routed. The Claude manifest sets no `version`, so Claude Code versions the plugin by commit and `claude plugin update` picks up every push. A plugin does not put `opencode-delegate` on PATH: also run `scripts/install.sh --no-hooks` (or add the command yourself), because the supervisor needs the command to record decisions.
-- **Claude Code:** start a new session after installing.
-- **Codex:** new or changed hooks are skipped until trusted. Run `/hooks` in Codex and trust the workflow-skills routing entries.
-- Check with `opencode-delegate route doctor`: it reports the runtime, whether the PATH command runs the same routing code as the hooks, the policy, and each host's registrations (`not-installed`, `installed-unverified`, or `active-observed` once a hook event from the current runtime has been seen).
-
-Failure behavior. A running hook denies recognized delegation calls when the policy, state or payload is unreadable, and leaves every other tool alone. Hosts still fail open around the hook: Claude Code allows the call if the hook cannot start or times out, and Codex skips untrusted hooks. With `python3` missing, the entry point denies delegation calls. Local work is always possible.
-
-A consumed grant answers the host with `allow` plus the stored input. On Claude Code, `allow` also skips any permission prompt you configured for the `Agent` tool on that one call. On Codex, replaying through `updatedInput` has not been verified live yet. If Codex rejects that response it treats the hook as failed and runs the call with the retry's own arguments, which are still in the same session, worktree and target.
-
-Limits. The router checks that the recorded source words exist and that the record is consistent with the policy; it cannot check that the supervisor classified the work truthfully. For example, recording an OpenCode assignment's work under a new `--assignment` name, or quoting an unrelated later user message as the override, gets past the "OpenCode stays OpenCode" rule. It is a procedure guard, not a security boundary: an agent that can edit its hook or state files, or start another CLI from a shell, can get around it.
 
 ## Context watch
 
@@ -128,7 +105,7 @@ The hook never hard-stops the turn (`continue: false`): that would end the turn 
 
 Thresholds are absolute because quality tracks absolute tokens, not the share of the window: Anthropic's Opus 4.6 system card shows the same 1M-window model dropping from 93 to 76-78 on MRCR v2 8-needle between the 128k-256k and 524k-1M bands. Claude Code's own warning on a 1M window only appears at about 947k. On a 200k-window model Claude Code auto-compacts at about 167k, before WARN, so those sessions rely on its built-in notice.
 
-Install it as its own plugin (`context-watch@workflow-skills`) or through `scripts/install.sh --agent claude`, which registers it by default under the marker `workflow-skills-context-watch`. The two hooks are independent: either can be installed or removed without the other. Configure it through `CONTEXT_WATCH_WARN`, `CONTEXT_WATCH_URGE` and `CONTEXT_WATCH_DISABLE`, set in the environment (or `settings.json` `env`) or in `~/.config/workflow-skills/context-watch.conf`; the environment wins. Subagent prompts and tool calls are ignored. It is Claude Code only: the skill's `status` command reads Claude Code transcripts. Any failure is silent: the hook runs through a shim that always exits 0, so a broken install never blocks a prompt.
+Install it as its own plugin (`context-watch@workflow-skills`) or through `scripts/install.sh --agent claude`, which registers it by default under the marker `workflow-skills-context-watch`. Configure it through `CONTEXT_WATCH_WARN`, `CONTEXT_WATCH_URGE` and `CONTEXT_WATCH_DISABLE`, set in the environment (or `settings.json` `env`) or in `~/.config/workflow-skills/context-watch.conf`; the environment wins. Subagent prompts and tool calls are ignored. It is Claude Code only: the skill's `status` command reads Claude Code transcripts. Any failure is silent: the hook runs through a shim that always exits 0, so a broken install never blocks a prompt.
 
 Not on OpenCode yet: the OpenCode 2.x plugin API (`setup(api)`) has no stable prompt or context hooks. Upstream lists them as a future migration step.
 
@@ -145,11 +122,9 @@ See [CONTRIBUTING.md](CONTRIBUTING.md). In short: copy [templates/skill-template
 skills/            one directory per skill, each with a SKILL.md
                    (optionally scripts/ and agents/ it references)
 templates/         skeleton for authoring new skills
-hooks/             routing hooks: hooks.json (Claude Code plugin), codex-hooks.json (Codex plugin)
 plugins/           standalone plugins: context-watch (its scripts/ links to skills/context-watch/scripts)
 scripts/           install.sh, lint-skills.sh, and their tests
-tests/routing/     sanitized host payload fixtures for the routing tests
-tests/evals/       paid behavioral scenarios (delegation-routing/, context-watch/) and recorded results
+tests/evals/       paid behavioral scenarios (context-watch/) and recorded results
 .github/workflows/ CI that lints every skill
 ```
 

@@ -13,8 +13,6 @@ jobs:
         run: bash scripts/test-install.sh
       - name: Test skill linter
         run: bash scripts/test-lint-skills.sh
-      - name: Test delegation routing
-        run: python3 scripts/test-routing.py
       - name: Test context-watch
         run: python3 scripts/test-context-watch.py
       - name: Test voice

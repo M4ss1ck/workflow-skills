@@ -387,6 +387,25 @@ echo "$out" | jq -e '(.cost_usd * 10000 | round) == 126' >/dev/null \
 run_delegate "$oc" decide "$(echo "$out" | jq -r .task_id)" accept --reason "cost fixture" >/dev/null
 rm -f "$conf_file"
 
+# --- removed router ---------------------------------------------------------
+
+# Hooks from an older install still run `route hook`: silent success, or their
+# shim denies every native subagent. Nothing under `route` may launch a worker.
+tasks_before="$(run_delegate "$oc" list --json)"
+out="$(run_delegate "$oc" route hook --host claude <<<'{"hook_event_name":"PreToolUse","tool_name":"Agent"}' 2>&1)" \
+  || fail "opencode: route hook must succeed for old hooks: $out"
+[ -z "$out" ] || fail "opencode: route hook must stay silent: $out"
+for args in "" doctor "record --proposal x"; do
+  set +e
+  # shellcheck disable=SC2086
+  msg="$(run_delegate "$oc" route $args 2>&1)"
+  code=$?
+  set -e
+  [ "$code" -eq 2 ] || fail "opencode: route $args should exit 2, got $code: $msg"
+  grep -q "'route' was removed" <<<"$msg" || fail "opencode: route $args does not say it was removed: $msg"
+done
+[ "$(run_delegate "$oc" list --json)" = "$tasks_before" ] || fail "opencode: a route command created a Task"
+
 # --- delegation policy ------------------------------------------------------
 
 # an unconfigured conf is conservative, not permissive
@@ -1884,7 +1903,7 @@ cfg_repo="$stub_dir/repo-cfg"
 mkdir -p "$cfg_repo/sub/deeper" "$cfg_repo/.workflow-skills"
 git -C "$cfg_repo" init -q
 mkdir -p "$(dirname "$conf_file")"
-printf 'OPENCODE_SUBAGENT_DELEGATION_POLICY=explicit\nOPENCODE_SUBAGENT_MODEL=global/model\nOPENCODE_SUBAGENT_STALL_SECONDS=111\nOPENCODE_SUBAGENT_READONLY_AGENTS=global-reader\n' >"$conf_file"
+printf 'OPENCODE_SUBAGENT_DELEGATION_POLICY=explicit\nOPENCODE_SUBAGENT_MODEL=global/model\nOPENCODE_SUBAGENT_STALL_SECONDS=111\n' >"$conf_file"
 cfg_file="$cfg_repo/.workflow-skills/subagents.conf"
 printf 'OPENCODE_SUBAGENT_DELEGATION_POLICY=auto\nOPENCODE_SUBAGENT_MODEL=repo/model\nOPENCODE_SUBAGENT_RESEARCH_MODEL=repo/research\n' >"$cfg_file"
 
@@ -1900,7 +1919,6 @@ echo "$cfg" | jq -e --arg f "$cfg_file" \
 # default fills the rest
 echo "$cfg" | jq -e --arg f "$conf_file" \
   '.OPENCODE_SUBAGENT_STALL_SECONDS == {value: "111", source: $f}
-   and .OPENCODE_SUBAGENT_READONLY_AGENTS == {value: "global-reader", source: $f}
    and .OPENCODE_SUBAGENT_RETENTION_DAYS == {value: "90", source: "default"}' >/dev/null \
   || fail "opencode: global values did not survive a repo file: $cfg"
 
@@ -1933,13 +1951,14 @@ echo "$cfg" | jq -e --arg f "$cfg_repo/sub/.workflow-skills/subagents.conf" \
   || fail "opencode: a subdirectory repo config did not win: $cfg"
 rm -rf "$cfg_repo/sub/.workflow-skills"
 
-# a repo file overrides the read-only patterns and the stall threshold too
+# a repo file overrides the stall threshold too; the key only the removed router
+# read is dropped without a warning
 printf 'OPENCODE_SUBAGENT_DELEGATION_POLICY=auto\nOPENCODE_SUBAGENT_READONLY_AGENTS=repo-reader\nOPENCODE_SUBAGENT_STALL_SECONDS=222\n' >"$cfg_file"
 cfg="$(cd "$cfg_repo" && run_delegate "$oc" config --json)"
 echo "$cfg" | jq -e --arg f "$cfg_file" \
-  '.OPENCODE_SUBAGENT_READONLY_AGENTS == {value: "repo-reader", source: $f}
-   and .OPENCODE_SUBAGENT_STALL_SECONDS == {value: "222", source: $f}' >/dev/null \
-  || fail "opencode: repo read-only/stall overrides did not win: $cfg"
+  '.OPENCODE_SUBAGENT_STALL_SECONDS == {value: "222", source: $f}
+   and (has("OPENCODE_SUBAGENT_READONLY_AGENTS") | not) and .warnings == []' >/dev/null \
+  || fail "opencode: repo stall override or the retired read-only key is wrong: $cfg"
 printf 'OPENCODE_SUBAGENT_DELEGATION_POLICY=auto\nOPENCODE_SUBAGENT_MODEL=repo/model\nOPENCODE_SUBAGENT_RESEARCH_MODEL=repo/research\n' >"$cfg_file"
 
 # retention is global only, and a key no layer knows is inert: both warn

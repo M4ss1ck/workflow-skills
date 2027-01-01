@@ -408,7 +408,6 @@ test('setup report: every prerequisite present', () => {
     delegatePath: '/home/u/.local/bin/opencode-delegate\n',
     engine: '/checkout/skills/opencode-subagent/scripts/delegate.sh',
     config: { OPENCODE_SUBAGENT_DELEGATION_POLICY: { value: 'auto', source: 'default' }, OPENCODE_SUBAGENT_MODEL: { value: 'oc/cheap', source: 'conf' }, OPENCODE_SUBAGENT_RESEARCH_MODEL: { value: 'oc/r', source: 'conf' } },
-    doctor: { hosts: { claude: { registrations: [{ path: '/home/u/.claude/settings.json', missing_events: [] }] } } },
   })
   expect(out.includes('MISSING')).toBe(false)
   expect(out.includes('mod loaded')).toBe(true)
@@ -418,18 +417,16 @@ test('setup report: every prerequisite present', () => {
   expect(out.includes('policy auto (default)')).toBe(true)
   expect(out.includes('worker model oc/cheap')).toBe(true)
   expect(out.includes('research model oc/r')).toBe(true)
-  expect(out.includes('routing hooks registered in /home/u/.claude/settings.json')).toBe(true)
+  expect(out.includes('routing')).toBe(false)
 })
 
 test('setup report: missing prerequisites are named with a fix', () => {
-  const out = setupReport({ version: '2.0.1', delegatePath: undefined, config: undefined, doctor: undefined })
+  const out = setupReport({ version: '2.0.1', delegatePath: undefined, config: undefined })
   expect(out.includes('OLD  Claude Code 2.0.1')).toBe(true)
   expect(out.includes('opencode-delegate not on PATH: run bash scripts/install.sh')).toBe(true)
   expect(out.includes('policy and models unreadable')).toBe(true)
-  expect(out.includes('routing hooks unknown')).toBe(true)
-  const partial = setupReport({ version: undefined, delegatePath: 'x', config: {}, doctor: { hosts: { claude: { registrations: [{ path: 's.json', missing_events: ['PostToolUse'] }] } } } })
+  const partial = setupReport({ version: undefined, delegatePath: 'x', config: {} })
   expect(partial.includes('Claude Code version unknown')).toBe(true)
-  expect(partial.includes('missing PostToolUse')).toBe(true)
 })
 
 test('/opencode-setup is registered and runs the checks through process.run', async ($, on) => {
@@ -440,7 +437,7 @@ test('/opencode-setup is registered and runs the checks through process.run', as
   on('session.start', () => ({ cwd: '/work' }))
   on('process.run', ($, e) => {
     argvs.push(e.argv)
-    const out = e.argv[0] === 'claude' ? `${MIN_CLAUDE} (Claude Code)` : e.argv[2] === 'config' ? '{}' : e.argv[2] === 'route' ? '{"hosts":{}}' : '/bin/opencode-delegate'
+    const out = e.argv[0] === 'claude' ? `${MIN_CLAUDE} (Claude Code)` : e.argv[2] === 'config' ? '{}' : '/bin/opencode-delegate'
     return { value: { exitCode: 0, stdout: out, stderr: '' } }
   })
   await $.session.start({ surface: 'terminal', isInteractive: true, cwd: '/work' })
@@ -449,6 +446,7 @@ test('/opencode-setup is registered and runs the checks through process.run', as
   expect(r.text.includes('mod loaded')).toBe(true)
   expect(r.text.includes('opencode-delegate at /bin/opencode-delegate')).toBe(true)
   expect(argvs.some(a => a[2] === 'config' && a.includes('/work'))).toBe(true)
+  expect(argvs.some(a => a[2] === 'route')).toBe(false)
 })
 
 test('both types may call SubagentHandback, and only after the mod handed back its report', async ($, on) => {

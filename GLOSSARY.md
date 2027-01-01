@@ -25,7 +25,7 @@ _Avoid_: Continuation prompt, resume prompt
 ## OpenCode subagent
 
 **Delegation policy**:
-How freely the model may hand work to OpenCode: never (`off`), only when asked (`explicit`), or on its own judgment (`auto`). Under `explicit` and `auto` it also decides which native subagent calls get routed to OpenCode; under `off` native subagents are untouched.
+How freely the model may hand work to OpenCode: never (`off`), only when asked (`explicit`), or on its own judgment (`auto`). It never affects the host's native subagents.
 
 **Global config**:
 The user's delegation settings that apply wherever no repo says otherwise.
