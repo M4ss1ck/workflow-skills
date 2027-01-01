@@ -6,3 +6,7 @@ The delegation policy used to govern all delegation: under `off` the routing hoo
 
 - There is no longer a policy value that disables native delegation; that belongs to the host's own permissions (for Claude Code, a deny rule on the Agent tool).
 - "A review is never done by its author" still holds under `off`: the independent reviewer becomes a native subagent instead of the OpenCode researcher.
+
+## Amendment: no routing at all (2027-01-01)
+
+The routing hook is gone ([0003](0003-remove-the-delegation-router.md)), so native subagents run unrouted under every policy. `off` still means "never launch an OpenCode worker or researcher".

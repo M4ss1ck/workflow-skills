@@ -29,7 +29,7 @@ A Session resumed into a new Task keeps the server of the Task that owned it.
 
 ## Will a launch here link?
 
-`opencode-delegate link-status [--json] [--link|--no-link]` answers before you launch: the verdict and its reason, the key's value and source (`default` or the conf file), any flag, whether `OPENCODE_SESSION_ID` is set, service reachability (`reachable`, `reachable_parent_not_found`, `unreachable`, or `not_checked` under `off` or an unsupported CLI) and the OpenCode version against the 2.4 minimum. JSON fields: `key`, `value`, `source`, `flag`, `parent_env`, `service`, `opencode_version`, `min_version`, `version_ok`, `would_link`, `reason` (a fallback reason, `off`, or `null`). `route doctor` carries the same object under `link`, and `scripts/install.sh --doctor` prints it as its `link` line.
+`opencode-delegate link-status [--json] [--link|--no-link]` answers before you launch: the verdict and its reason, the key's value and source (`default` or the conf file), any flag, whether `OPENCODE_SESSION_ID` is set, service reachability (`reachable`, `reachable_parent_not_found`, `unreachable`, or `not_checked` under `off` or an unsupported CLI) and the OpenCode version against the 2.4 minimum. JSON fields: `key`, `value`, `source`, `flag`, `parent_env`, `service`, `opencode_version`, `min_version`, `version_ok`, `would_link`, `reason` (a fallback reason, `off`, or `null`). `scripts/install.sh --doctor` prints it as its `link` line.
 
 ## The host server
 

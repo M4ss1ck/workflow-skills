@@ -103,7 +103,6 @@ cmd_init() {
 
   [[ "$slug" =~ ^[a-z0-9]+(-[a-z0-9]+)*$ ]] \
     || reject_slug "invalid comparison slug '$slug': it must match ^[a-z0-9]+(-[a-z0-9]+)*$"
-  # routing assignments (compare-SLUG-a-uN) are capped at 64 characters
   [ "${#slug}" -le 40 ] || reject_slug "comparison slug '$slug' is longer than 40 characters"
   [ "$model_a" != "$model_b" ] \
     || die "the two candidates must use different models (both are '$model_a')"

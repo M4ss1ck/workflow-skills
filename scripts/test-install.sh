@@ -293,145 +293,165 @@ echo 'OPENCODE_SUBAGENT_MODEL=stub/model' >"$tmp_home/.config/workflow-skills/su
 out="$(XDG_CONFIG_HOME="$tmp_home/.config" HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
 echo "$out" | grep -q 'stub/model' || { echo "FAIL  --doctor missing conf contents" >&2; exit 1; }
 
-# ---------------------------------------------------------------- routing hooks
+# ------------------------------------------------- hooks: retired router, shared rules
 
-agent_payload='{"hook_event_name":"PreToolUse","session_id":"t","cwd":"/","tool_name":"Agent","tool_input":{"prompt":"x"}}'
 settings="$tmp_home/.claude/settings.json"
+codex_hooks="$tmp_home/.codex/hooks.json"
+old_shim="$XDG_DATA_HOME/workflow-skills/route-hook-shim.sh"
 
-hook_commands() {  # the owned hook commands in a settings/hooks file, one per line
-  python3 - "$1" <<'PY'
+marked_commands() {  # FILE MARKER: the hook commands ending in "# MARKER", one per line
+  [ -f "$1" ] || return 0
+  python3 - "$1" "$2" <<'PY'
 import json, sys
 data = json.load(open(sys.argv[1]))
 for groups in data.get("hooks", {}).values():
     for group in groups:
         for h in group["hooks"]:
-            if h["command"].rstrip().endswith("# workflow-skills-routing"):
+            if h["command"].rstrip().endswith("# " + sys.argv[2]):
                 print(h["command"])
 PY
 }
+hook_commands() { marked_commands "$1" workflow-skills-routing; }
 
-# run a hook command the way a host does: sh -c, from /, with a PATH that has
-# only the system directories: no ~/.local/bin, no conda/pyenv python
-run_hook_command() {
-  env -i HOME="$tmp_home" PATH="/usr/bin:/bin" XDG_STATE_HOME="$XDG_STATE_HOME" XDG_CONFIG_HOME="$XDG_CONFIG_HOME" \
-    /bin/sh -c "cd / && $1" <<<"$agent_payload"
-}
-
-# claude: hooks are merged next to unrelated settings and hooks, idempotently
-rm -rf "$settings" "$XDG_DATA_HOME"
-mkdir -p "$(dirname "$settings")"
-cat >"$settings" <<'JSON'
-{"model": "keep-me", "hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [{"type": "command", "command": "echo unrelated"}]}]}}
-JSON
-out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null)"
-echo "$out" | grep -q 'new Claude Code session' || fail "claude hook install did not print reload steps: $out"
-HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
-[ "$(hook_commands "$settings" | wc -l)" -eq 4 ] || fail "expected 4 owned claude hook entries after rerun: $(hook_commands "$settings")"
-grep -q 'echo unrelated' "$settings" || fail "unrelated claude hook was lost"
-grep -q '"keep-me"' "$settings" || fail "unrelated claude setting was lost"
-python3 -c "import json,re,sys; d=json.load(open(sys.argv[1])); m=[g['matcher'] for g in d['hooks']['PreToolUse'] if 'matcher' in g and 'workflow' in g['hooks'][0]['command']]; assert m and re.search(m[0],'Agent'), m" "$settings" \
-  || fail "claude PreToolUse matcher missing"
-python3 -c "import json,re,sys; d=json.load(open(sys.argv[1])); m=[g['matcher'] for g in d['hooks']['PostToolUse'] if 'workflow-skills-routing' in g['hooks'][0]['command']]; assert m and re.search(m[0],'Agent') and not re.search(m[0],'SendMessage'), m" "$settings" \
-  || fail "claude PostToolUse matcher missing"
-
-# the registered command runs without PATH help and denies an unrecorded Agent call
-cmd="$(hook_commands "$settings" | head -1)"
-echo "$cmd" | grep -q "$repo_root/skills/opencode-subagent/scripts/delegate.sh" || fail "symlink-mode hook does not use the checkout: $cmd"
-out="$(run_hook_command "$cmd")"
-echo "$out" | grep -q '"permissionDecision": "deny"' || fail "installed claude hook did not deny: $out"
-
-# the checkout switching to a branch without routing must not block prompts:
-# delegation calls are denied, every other event passes with exit 0 and no output
-cp -R "$repo_root/skills/opencode-subagent" "$tmp_root/old-skill"
-# stands in for a delegate.sh from before routing: it rejects the unknown option
-# and exits 2, the code Claude Code reads as "block this prompt" (no git history
-# needed; CI checkouts are shallow)
-cat >"$tmp_root/old-skill/scripts/delegate.sh" <<'OLD'
+# What install.sh registered before the router was removed, next to a user hook.
+seed_old_routing() {  # FILE HOST EVENT...
+  local file="$1" host="$2"
+  shift 2
+  mkdir -p "$(dirname "$file")" "$(dirname "$old_shim")"
+  # the shim as it shipped: a failing entry point denies every native subagent
+  cat >"$old_shim" <<'SHIM'
 #!/usr/bin/env bash
-echo "ERROR: unknown option: --host" >&2
-exit 2
-OLD
-rm -f "$tmp_root/old-skill/scripts/routing.py"
-old_cmd="${cmd//$repo_root\/skills\/opencode-subagent/$tmp_root/old-skill}"
-[ "$old_cmd" != "$cmd" ] || fail "could not retarget the hook command at an old checkout"
-out="$(run_hook_command "$old_cmd")" || fail "hook command exited non-zero against an old checkout"
-echo "$out" | grep -q '"permissionDecision":"deny"' || fail "old checkout did not deny a delegation call: $out"
+payload="$(cat)"
+out="$(printf '%s' "$payload" | bash "$1" route hook --host "$2" 2>/dev/null)" && [ -z "$out" ] && exit 0
+echo '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny"}}'
+SHIM
+  python3 - "$file" "$old_shim" "$repo_root/skills/opencode-subagent/scripts/delegate.sh" "$host" "$@" <<'PY'
+import json, shlex, sys
+path, shim, entry, host, *events = sys.argv[1:]
+cmd = f"OPENCODE_DELEGATE_PYTHON=/usr/bin/python3 /usr/bin/env bash {shlex.quote(shim)} {shlex.quote(entry)} {host} # workflow-skills-routing"
+hooks = {e: [{"hooks": [{"type": "command", "command": cmd, "timeout": 10}]}] for e in events}
+hooks.setdefault("PreToolUse", []).append({"matcher": "Bash", "hooks": [{"type": "command", "command": "echo unrelated"}]})
+json.dump({"model": "keep-me", "hooks": hooks}, open(path, "w"))
+PY
+}
+seed_claude() { seed_old_routing "$settings" claude UserPromptSubmit SessionStart PreToolUse PostToolUse; }
+seed_codex() { seed_old_routing "$codex_hooks" codex UserPromptSubmit SessionStart PreToolUse; }
+
+# before the installer runs again, the old hooks must let native subagents through
+rm -rf "$settings" "$XDG_DATA_HOME"
+seed_claude
+cmd="$(hook_commands "$settings" | head -1)"
+for event in PreToolUse UserPromptSubmit; do
+  out="$(env -i HOME="$tmp_home" PATH="/usr/bin:/bin" /bin/sh -c "cd / && $cmd" <<<"{\"hook_event_name\":\"$event\",\"tool_name\":\"Agent\"}")" \
+    || fail "an old routing hook exited non-zero on $event"
+  [ -z "$out" ] || fail "an old routing hook still answers $event: $out"
+done
+
+# installing deletes them from both hosts and keeps everything else; the shim
+# goes with the last host that used it
+seed_codex
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
+echo "$out" | grep -q 'settings.json still has the removed routing hooks' \
+  || fail "--doctor does not report leftover routing hooks"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null)"
+echo "$out" | grep -q 'claude: deleted 4 leftover routing hook entries' || fail "claude routing cleanup not reported: $out"
+[ -z "$(hook_commands "$settings")" ] || fail "install left routing entries in the claude settings"
+grep -q 'echo unrelated' "$settings" || fail "routing cleanup removed an unrelated hook"
+grep -q '"keep-me"' "$settings" || fail "routing cleanup lost an unrelated setting"
+[ -e "$old_shim" ] || fail "the routing shim was deleted while codex still uses it"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex </dev/null)"
+echo "$out" | grep -q 'codex: deleted 3 leftover routing hook entries' || fail "codex routing cleanup not reported: $out"
+[ -z "$(hook_commands "$codex_hooks")" ] || fail "install left routing entries in the codex hooks"
+grep -q 'echo unrelated' "$codex_hooks" || fail "codex routing cleanup removed an unrelated hook"
+[ ! -e "$old_shim" ] || fail "the routing shim outlived its last user"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null)"
+! echo "$out" | grep -qi 'routing' || fail "a clean install still talks about routing: $out"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
+! echo "$out" | grep -qi 'routing' || fail "--doctor still talks about routing when clean"
+
+# --no-hooks and --remove-hooks delete them too
+seed_claude
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --no-hooks </dev/null >/dev/null
+[ -z "$(hook_commands "$settings")" ] || fail "--no-hooks kept the removed routing hooks"
+seed_claude
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-hooks --agent claude </dev/null >/dev/null
+[ -z "$(hook_commands "$settings")" ] || fail "--remove-hooks left routing entries"
+grep -q 'echo unrelated' "$settings" || fail "--remove-hooks removed an unrelated hook"
+
+# a codex install with nothing to clean creates no hooks file
+rm -f "$codex_hooks"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex </dev/null >/dev/null
+[ ! -e "$codex_hooks" ] || fail "a codex install wrote a hooks file"
+
+# an unreadable hooks file is reported and left alone; the install still finishes
+mkdir -p "$(dirname "$codex_hooks")"
+echo '{broken "# workflow-skills-routing"' >"$codex_hooks"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex </dev/null 2>&1)" || fail "a broken hooks file aborted the install: $out"
+echo "$out" | grep -q 'codex: could not delete the removed routing hooks' || fail "a broken hooks file was not reported: $out"
+! echo "$out" | grep -q 'codex: deleted' || fail "a failed cleanup was reported as done: $out"
+grep -q '{broken' "$codex_hooks" || fail "a broken hooks file was rewritten"
+rm -f "$codex_hooks"
+
+printf '%s' '{broken' >"$settings"
 set +e
-out="$(env -i HOME="$tmp_home" PATH="/usr/bin:/bin" /bin/sh -c "cd / && $old_cmd" <<<'{"hook_event_name":"UserPromptSubmit","session_id":"t","prompt":"hi"}')"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-hooks --agent claude </dev/null 2>&1)"
 status=$?
 set -e
-[ "$status" -eq 0 ] && [ -z "$out" ] || fail "old checkout blocked a user prompt (exit $status): $out"
-rm -rf "$tmp_root/old-skill/scripts/delegate.sh"
-out="$(run_hook_command "$old_cmd")" || fail "hook command exited non-zero with the entry missing"
-echo "$out" | grep -q '"permissionDecision":"deny"' || fail "missing entry did not deny: $out"
+[ "$status" -ne 0 ] && echo "$out" | grep -q 'nothing was removed from it' || fail "--remove-hooks hid a broken settings file (exit $status): $out"
+! echo "$out" | grep -q 'hooks    claude: removed' || fail "--remove-hooks claimed success on a broken settings file: $out"
+rm -f "$settings"
 
-# a symlinked settings.json (dotfiles) is edited through the link, keeping its mode
-dotfiles="$tmp_root/dotfiles"
-mkdir -p "$dotfiles"
-echo '{"model": "linked"}' >"$dotfiles/settings.json"
-chmod 640 "$dotfiles/settings.json"
-mv "$settings" "$tmp_root/settings.backup.json"
-ln -s "$dotfiles/settings.json" "$settings"
-HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
-[ -L "$settings" ] || fail "symlinked settings.json was replaced by a regular file"
-[ "$(hook_commands "$dotfiles/settings.json" | wc -l)" -eq 4 ] || fail "hooks not written through the settings symlink"
-[ "$(stat -c %a "$dotfiles/settings.json")" = 640 ] || fail "settings.json mode changed: $(stat -c %a "$dotfiles/settings.json")"
-rm "$settings"
-mv "$tmp_root/settings.backup.json" "$settings"
-
-# removal takes only owned entries
-HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-hooks --agent claude </dev/null >/dev/null
-[ -z "$(hook_commands "$settings")" ] || fail "--remove-hooks left owned entries"
-grep -q 'echo unrelated' "$settings" || fail "--remove-hooks removed an unrelated hook"
-out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-hooks --agent claude </dev/null)"
-echo "$out" | grep -q 'nothing to remove' || fail "second --remove-hooks was not a no-op: $out"
-
-# --no-hooks skips registration and says so
-out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --no-hooks </dev/null)"
-echo "$out" | grep -q 'skipped (--no-hooks)' || fail "--no-hooks not reported: $out"
-[ -z "$(hook_commands "$settings")" ] || fail "--no-hooks registered hooks"
-
-# a generic target reports enforcement as unavailable
-out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --dir "$tmp_root/custom skills" </dev/null)"
-echo "$out" | grep -q 'not available for these targets' || fail "--dir did not report enforcement unavailable: $out"
-
-# an installed workflow-skills plugin already ships the hooks: no duplicate
-mkdir -p "$tmp_home/.claude/plugins"
-echo '{"version":2,"plugins":{"workflow-skills@workflow-skills":[{"installPath":"/x"}]}}' >"$tmp_home/.claude/plugins/installed_plugins.json"
-out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null)"
-echo "$out" | grep -q 'not adding a duplicate' || fail "plugin registration not detected: $out"
-mkdir -p "$tmp_home/.codex"
-printf '[plugins."workflow-skills@local"]\nenabled = true\n' >"$tmp_home/.codex/config.toml"
-out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex </dev/null 2>&1)"
-echo "$out" | grep -q 'not verified on Codex' || fail "codex plugin hooks not flagged as unverified: $out"
-rm -f "$tmp_home/.codex/config.toml"
-[ -z "$(hook_commands "$settings")" ] || fail "hooks duplicated next to the plugin"
+# an installed plugin from before the removal keeps its own router: say so
+plugin_dir="$tmp_root/plugin cache/workflow-skills"
+mkdir -p "$tmp_home/.claude/plugins" "$plugin_dir/skills/opencode-subagent/scripts"
+printf '{"version": 2, "plugins": {"workflow-skills@market": [{"installPath": "%s"}]}}\n' "$plugin_dir" >"$tmp_home/.claude/plugins/installed_plugins.json"
+: >"$plugin_dir/skills/opencode-subagent/scripts/route-hook-shim.sh"
+for args in "--agent claude" --doctor; do
+  # shellcheck disable=SC2086
+  out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" $args </dev/null 2>&1)"
+  echo "$out" | grep -q 'claude plugin update workflow-skills@market' || fail "install.sh $args does not report an old router plugin: $out"
+done
+rm "$plugin_dir/skills/opencode-subagent/scripts/route-hook-shim.sh"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null 2>&1)"
+! echo "$out" | grep -q 'still blocks' || fail "an updated plugin is reported as old: $out"
 rm -rf "$tmp_home/.claude/plugins"
+mkdir -p "$tmp_home/.codex/plugins/cache/x/skills/opencode-subagent/scripts"
+printf '[plugins."workflow-skills@local"]\nenabled = true\n' >"$tmp_home/.codex/config.toml"
+: >"$tmp_home/.codex/plugins/cache/x/skills/opencode-subagent/scripts/route-hook-shim.sh"
+out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --doctor)"
+echo "$out" | grep -q 'update it in Codex' || fail "--doctor does not report an old router plugin in codex: $out"
+rm -rf "$tmp_home/.codex/config.toml" "$tmp_home/.codex/plugins"
 
-# codex: hooks.json gets the entries and the trust step is printed
-out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex </dev/null)"
-echo "$out" | grep -q 'trust' || fail "codex trust step not printed: $out"
-[ "$(hook_commands "$tmp_home/.codex/hooks.json" | wc -l)" -eq 3 ] || fail "expected 3 codex hook entries"
-python3 -c "import json,sys; assert 'PostToolUse' not in json.load(open(sys.argv[1]))['hooks']" "$tmp_home/.codex/hooks.json" \
-  || fail "codex registered the claude-only PostToolUse hook"
-hook_commands "$tmp_home/.codex/hooks.json" | head -1 | grep -q -- 'delegate.sh codex # workflow-skills-routing' || fail "codex hook does not pass host codex"
-
-# no python3: hooks are reported as not installed instead of half-written
+# no python3: the leftovers are reported, not half-edited
 nopy="$tmp_root/nopython"
 mkdir -p "$nopy"
 for tool in bash sh dirname basename mkdir ln rm cp mv readlink grep sed cat head wc env; do
   src="$(command -v "$tool" || true)"
   [ -n "$src" ] && ln -sf "$src" "$nopy/$tool"
 done
-rm -rf "$tmp_home/.codex/hooks.json"
+seed_codex
 out="$(HOME="$tmp_home" PATH="$nopy" "$nopy/bash" "$repo_root/scripts/install.sh" --agent codex </dev/null 2>&1)"
-echo "$out" | grep -q 'NOT installed: python3 is required' || fail "missing python3 not reported: $out"
-[ ! -e "$tmp_home/.codex/hooks.json" ] || fail "hooks written without python3"
+echo "$out" | grep -q 'python3 is required to delete them' || fail "missing python3 not reported: $out"
+[ "$(hook_commands "$codex_hooks" | wc -l)" -eq 3 ] || fail "codex hooks changed without python3"
+rm -f "$codex_hooks" "$old_shim"
+
+# a symlinked settings.json (dotfiles) is edited through the link, keeping its mode
+dotfiles="$tmp_root/dotfiles"
+mkdir -p "$dotfiles"
+echo '{"model": "linked"}' >"$dotfiles/settings.json"
+chmod 640 "$dotfiles/settings.json"
+rm -f "$settings"
+ln -s "$dotfiles/settings.json" "$settings"
+HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
+[ -L "$settings" ] || fail "symlinked settings.json was replaced by a regular file"
+[ "$(marked_commands "$dotfiles/settings.json" workflow-skills-context-watch | wc -l)" -eq 4 ] || fail "hooks not written through the settings symlink"
+[ "$(stat -c %a "$dotfiles/settings.json")" = 640 ] || fail "settings.json mode changed: $(stat -c %a "$dotfiles/settings.json")"
+rm "$settings"
 
 # copy mode: one owned runtime that survives the checkout disappearing
 checkout="$tmp_root/checkout copy"
 mkdir -p "$checkout"
-cp -R "$repo_root/scripts" "$repo_root/skills" "$repo_root/hooks" "$repo_root/plugins" "$checkout/"
+cp -R "$repo_root/scripts" "$repo_root/skills" "$repo_root/plugins" "$checkout/"
 rm -rf "$XDG_DATA_HOME" "$settings"
 HOME="$tmp_home" "$checkout/scripts/install.sh" --agent claude --copy </dev/null >/dev/null
 runtime="$XDG_DATA_HOME/workflow-skills/opencode-subagent"
@@ -444,11 +464,9 @@ compare_runtime="$XDG_DATA_HOME/workflow-skills/compare"
 [ "$(readlink "$tmp_home/.local/bin/model-compare")" = "$compare_runtime/compare.sh" ] \
   || fail "copy-mode model-compare does not point at the owned copy: $(readlink "$tmp_home/.local/bin/model-compare")"
 rm -rf "$checkout"
-out="$(cd / && HOME="$tmp_home" PATH="$tmp_home/.local/bin:$PATH" opencode-delegate route identity)" \
+out="$(cd / && HOME="$tmp_home" PATH="$tmp_home/.local/bin:$PATH" opencode-delegate policy)" \
   || fail "copy-mode PATH command broke after removing the checkout: $out"
-echo "$out" | grep -q "$runtime/scripts/routing.py" || fail "copy-mode identity is not the runtime: $out"
-out="$(run_hook_command "$(hook_commands "$settings" | head -1)")"
-echo "$out" | grep -q '"permissionDecision": "deny"' || fail "copy-mode hook broke after removing the checkout: $out"
+echo "$out" | grep -q '^DELEGATION_POLICY:' || fail "copy-mode PATH command does not answer: $out"
 
 # rerunning copy mode replaces the owned runtime; an unowned directory is never overwritten
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --copy </dev/null >/dev/null
@@ -458,23 +476,11 @@ out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --copy </
 echo "$out" | grep -q 'was not installed by workflow-skills' || fail "unowned runtime conflict not reported: $out"
 [ -f "$runtime/keep.txt" ] || fail "unowned runtime directory was overwritten"
 [ ! -e "$tmp_home/.local/bin/opencode-delegate" ] || fail "PATH command installed despite runtime conflict"
-[ -z "$(hook_commands "$settings" 2>/dev/null)" ] || fail "hooks installed despite runtime conflict"
 rm -rf "$runtime"
 
 # ---------------------------------------------------------------- context-watch hook
 
-cw_commands() {  # owned context-watch hook commands, one per line
-  [ -f "$1" ] || return 0
-  python3 - "$1" <<'PY'
-import json, sys
-data = json.load(open(sys.argv[1]))
-for groups in data.get("hooks", {}).values():
-    for group in groups:
-        for h in group["hooks"]:
-            if h["command"].rstrip().endswith("# workflow-skills-context-watch"):
-                print(h["command"])
-PY
-}
+cw_commands() { marked_commands "$1" workflow-skills-context-watch; }
 
 transcript="$tmp_root/session.jsonl"
 python3 - "$transcript" <<'PY'
@@ -489,14 +495,13 @@ run_cw() {  # the host's way: sh -c, from /, bare PATH; a fresh session id each 
     /bin/sh -c "cd / && $1" <<<"$payload"
 }
 
-# the default claude install registers it once, next to routing, idempotently
+# the default claude install registers it once, idempotently
 rm -rf "$settings" "$XDG_DATA_HOME" "$tmp_home/.claude/plugins"
 out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" </dev/null)"
 echo "$out" | grep -q 'context-watch has Claude stop past 200k' || fail "context-watch install was not announced: $out"
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
 [ "$(cw_commands "$settings" | wc -l)" -eq 4 ] || fail "expected 4 context-watch entries after rerun: $(cw_commands "$settings")"
 [ "$(cw_commands "$settings" | sort -u | wc -l)" -eq 1 ] || fail "context-watch events run different commands"
-[ "$(hook_commands "$settings" | wc -l)" -eq 4 ] || fail "context-watch disturbed the routing entries"
 for event in UserPromptSubmit PostToolUse PostToolUseFailure PreToolUse; do
   python3 -c "import json,sys; d=json.load(open(sys.argv[1])); assert any('context-watch' in h['command'] for g in d['hooks'][sys.argv[2]] for h in g['hooks'])" "$settings" "$event" \
     || fail "context-watch is not a $event hook"
@@ -515,38 +520,29 @@ status=$?
 set -e
 [ "$status" -eq 0 ] && [ -z "$out" ] || fail "missing core blocked a prompt (exit $status): $out"
 
-# --remove-context-watch takes only context-watch; --remove-hooks takes both
+# --remove-context-watch and --remove-hooks both take it
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-context-watch </dev/null >/dev/null
 [ -z "$(cw_commands "$settings")" ] || fail "--remove-context-watch left the entry"
-[ "$(hook_commands "$settings" | wc -l)" -eq 4 ] || fail "--remove-context-watch removed routing entries"
 out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-context-watch </dev/null)"
 echo "$out" | grep -q 'no context-watch hook to remove' || fail "second --remove-context-watch was not a no-op: $out"
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-hooks --agent claude </dev/null >/dev/null
-[ -z "$(cw_commands "$settings")$(hook_commands "$settings")" ] || fail "--remove-hooks left owned entries"
+[ -z "$(cw_commands "$settings")" ] || fail "--remove-hooks left owned entries"
 
-# --no-context-watch skips only it; --no-hooks skips everything
+# --no-context-watch and --no-hooks both skip it
 out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --no-context-watch </dev/null)"
 echo "$out" | grep -q 'context-watch skipped' || fail "--no-context-watch not reported: $out"
 [ -z "$(cw_commands "$settings")" ] || fail "--no-context-watch registered the hook"
-[ "$(hook_commands "$settings" | wc -l)" -eq 4 ] || fail "--no-context-watch skipped routing"
-HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-hooks --agent claude </dev/null >/dev/null
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude --no-hooks </dev/null >/dev/null
 [ -z "$(cw_commands "$settings")" ] || fail "--no-hooks registered context-watch"
 
-# an installed context-watch plugin already ships the hook; routing is still added
+# an installed context-watch plugin already ships the hook
 mkdir -p "$tmp_home/.claude/plugins"
 echo '{"version":2,"plugins":{"context-watch@workflow-skills":[{"installPath":"/x"}]}}' >"$tmp_home/.claude/plugins/installed_plugins.json"
 out="$(HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null)"
 echo "$out" | grep -q 'context-watch plugin is installed' || fail "context-watch plugin not detected: $out"
 [ -z "$(cw_commands "$settings")" ] || fail "context-watch duplicated next to its plugin"
-[ "$(hook_commands "$settings" | wc -l)" -eq 4 ] || fail "the context-watch plugin suppressed routing"
 rm -rf "$tmp_home/.claude/plugins"
-
-# codex gets routing only
-rm -f "$tmp_home/.codex/hooks.json"
-HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent codex </dev/null >/dev/null
-[ -z "$(cw_commands "$tmp_home/.codex/hooks.json")" ] || fail "context-watch registered for codex"
 
 # a plugin installed after a local registration takes over: the local entry goes
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
@@ -557,26 +553,29 @@ HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev
 [ -z "$(cw_commands "$settings")" ] || fail "local context-watch kept running next to its plugin"
 rm -rf "$tmp_home/.claude/plugins"
 
-# ownership is the trailing marker comment, never a substring: a checkout path
-# that contains the other marker must not make one install wipe the other
-for name in workflow-skills-context-watch workflow-skills-routing; do
-  odd="$tmp_root/$name/checkout"
-  mkdir -p "$odd"
-  cp -R "$repo_root/scripts" "$repo_root/skills" "$repo_root/hooks" "$repo_root/plugins" "$odd/"
-  rm -rf "$settings" "$XDG_DATA_HOME"
-  HOME="$tmp_home" "$odd/scripts/install.sh" --agent claude </dev/null >/dev/null
-  HOME="$tmp_home" "$odd/scripts/install.sh" --agent claude </dev/null >/dev/null
-  [ "$(hook_commands "$settings" | wc -l)" -eq 4 ] || fail "routing entries lost under a $name path: $(cat "$settings")"
-  [ "$(cw_commands "$settings" | wc -l)" -eq 4 ] || fail "context-watch entry lost under a $name path: $(cat "$settings")"
-  HOME="$tmp_home" "$odd/scripts/install.sh" --remove-context-watch </dev/null >/dev/null
-  [ "$(hook_commands "$settings" | wc -l)" -eq 4 ] || fail "--remove-context-watch took routing under a $name path"
-  rm -rf "$tmp_root/$name"
-done
+# ownership is the trailing marker comment, never a substring: cleaning up the
+# retired router must not take context-watch run from a checkout path naming it
+odd="$tmp_root/# workflow-skills-routing/checkout"
+mkdir -p "$odd"
+cp -R "$repo_root/scripts" "$repo_root/skills" "$repo_root/plugins" "$odd/"
+rm -rf "$settings" "$XDG_DATA_HOME"
+HOME="$tmp_home" "$odd/scripts/install.sh" --agent claude </dev/null >/dev/null
+python3 - "$settings" <<'PY'
+import json, sys
+data = json.load(open(sys.argv[1]))
+data["hooks"].setdefault("SessionStart", []).append({"hooks": [{"type": "command", "command": "true # workflow-skills-routing"}]})
+json.dump(data, open(sys.argv[1], "w"))
+PY
+# --no-context-watch: this run must not be able to add back what it deleted
+out="$(HOME="$tmp_home" "$odd/scripts/install.sh" --agent claude --no-context-watch </dev/null)"
+echo "$out" | grep -q 'deleted 1 leftover' || fail "the cleanup did not take exactly the routing entry: $out"
+[ "$(cw_commands "$settings" | wc -l)" -eq 4 ] || fail "context-watch entries lost under an odd path: $(cat "$settings")"
+rm -rf "$tmp_root/# workflow-skills-routing"
 
 # copy mode: an owned core that survives the checkout disappearing
 checkout="$tmp_root/checkout cw"
 mkdir -p "$checkout"
-cp -R "$repo_root/scripts" "$repo_root/skills" "$repo_root/hooks" "$repo_root/plugins" "$checkout/"
+cp -R "$repo_root/scripts" "$repo_root/skills" "$repo_root/plugins" "$checkout/"
 rm -rf "$settings" "$XDG_DATA_HOME"
 HOME="$tmp_home" "$checkout/scripts/install.sh" --agent claude --copy </dev/null >/dev/null
 cmd="$(cw_commands "$settings")"
@@ -602,7 +601,7 @@ HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev
 [ -L "$mod" ] && [ "$(readlink "$mod")" = "$repo_root/plugins/opencode-mod" ] || fail "opencode-mod is not linked to the checkout"
 [ -f "$mod/.claude-plugin/plugin.json" ] && [ -f "$mod/hooks/hooks.json" ] || fail "the linked opencode-mod has no plugin manifest or hooks.json"
 grep -q '"./register.js"' "$mod/hooks/hooks.json" || fail "opencode-mod's hooks.json does not load the module"
-! grep -q '"modules"' "$repo_root/hooks/hooks.json" || fail "the workflow-skills plugin still loads the mod: a second registration of both types"
+[ ! -e "$repo_root/hooks" ] || fail "the workflow-skills plugin ships hooks again: the mod and context-watch are their own plugins"
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
 [ -L "$mod" ] && [ "$(readlink "$mod")" = "$repo_root/plugins/opencode-mod" ] || fail "re-running install.sh broke the opencode-mod link"
 [ "$(find "$tmp_home/.claude/skills" -maxdepth 1 -name 'opencode-mod*' | wc -l)" -eq 1 ] || fail "re-running install.sh left more than one opencode-mod entry"
@@ -649,7 +648,7 @@ HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-mod </dev/null >/dev/n
 [ -f "$mod/keep" ] || fail "--remove-mod deleted a foreign opencode-mod directory"
 rm -rf "$mod"
 
-# --remove-mod deletes only our link; the routing and context-watch hooks stay
+# --remove-mod deletes only our link; the context-watch hook stays
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --agent claude </dev/null >/dev/null
 before="$(cat "$settings")"
 HOME="$tmp_home" "$repo_root/scripts/install.sh" --remove-mod </dev/null >/dev/null

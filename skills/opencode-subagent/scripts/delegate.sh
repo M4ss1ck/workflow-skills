@@ -32,9 +32,6 @@
 #   delegate.sh config --repo unset KEY         drop a key from the repo config
 #   delegate.sh help                            this text
 #
-# Routing native delegation (see scripts/routing.py):
-#   delegate.sh route hook|record|show|doctor|identity
-#
 # Options:
 #   --role worker|researcher worker edits code (default); researcher is read-only
 #                            with web access, for research and review
@@ -92,8 +89,9 @@ conf_file="${XDG_CONFIG_HOME:-$HOME/.config}/workflow-skills/subagents.conf"
 # Per-repo config: the nearest <dir>/.workflow-skills/subagents.conf between the
 # Task's tree and its worktree root (see config_cwd / repo_conf_lookup).
 repo_conf_rel=".workflow-skills/subagents.conf"
-readonly_key="OPENCODE_SUBAGENT_READONLY_AGENTS"
-default_readonly_agents="*-reviewer *-explorer"
+# Only the removed routing hooks read this key. Config files may still carry it,
+# so it is accepted without an "unknown key" warning and has no effect.
+retired_readonly_key="OPENCODE_SUBAGENT_READONLY_AGENTS"
 # Resolve our own path through symlinks: the script is reachable as
 # ~/.local/bin/opencode-delegate and as a symlinked skills directory, and
 # dirname of the *invocation* path would look for orchestration.sh next to the
@@ -165,27 +163,17 @@ repo_conf_resolved=0
 repo_conf_dir=""
 _config_cwd=""
 
-# Native delegation routing (hooks and supervisors) never touches Tasks, the
-# worker model or OpenCode: dispatch before any of that is parsed or prepared.
+# The native-delegation router was removed. Hooks registered by an earlier
+# symlink install call `route hook` until install.sh runs again, and their shim denies
+# every native subagent when this fails, so answer with silence: the call goes
+# through. Without this, "route ..." would also parse as a legacy task prompt.
 if [ "${1:-}" = "route" ]; then
-  shift
-  python="${OPENCODE_DELEGATE_PYTHON:-python3}"
-  if ! command -v "$python" >/dev/null 2>&1; then
-    if [ "${1:-}" = "hook" ]; then
-      # No interpreter means no router: fail closed for delegation calls only.
-      payload="$(cat)"
-      # The event key, never the bare word, with whitespace stripped so any formatting matches.
-      case "$(printf '%s' "$payload" | tr -d '[:space:]')" in
-        *'"hook_event_name":"PreToolUse"'*)
-          printf '%s\n' '{"hookSpecificOutput":{"hookEventName":"PreToolUse","permissionDecision":"deny","permissionDecisionReason":"opencode-subagent routing cannot run: its Python interpreter was not found. Native delegation stays blocked; run opencode-delegate route doctor. If this was a review, do not review your own work instead: tell the user no independent review ran."}}' ;;
-      esac
-      exit 0
-    fi
-    die_route="ERROR: routing needs Python 3 ($python not found; set OPENCODE_DELEGATE_PYTHON)"
-    echo "$die_route" >&2
-    exit 2
+  if [ "${2:-}" = "hook" ]; then
+    cat >/dev/null
+    exit 0
   fi
-  exec "$python" "$skill_dir/scripts/routing.py" "$@"
+  echo "ERROR: 'route' was removed: native subagents are no longer gated. Run scripts/install.sh --agent claude (or codex) to delete leftover routing hooks. If an old workflow-skills plugin is what blocked you, update the plugin." >&2
+  exit 2
 fi
 
 # shellcheck source=skills/opencode-subagent/scripts/orchestration.sh
@@ -317,7 +305,7 @@ repo_conf() {
 # The keys a repo file may override. Retention is global only: the state store is.
 conf_overridable() {
   case "$1" in
-    "$policy_key"|"$model_key"|"$research_model_key"|"$readonly_key"|"$stall_key"|"$link_key") return 0 ;;
+    "$policy_key"|"$model_key"|"$research_model_key"|"$stall_key"|"$link_key") return 0 ;;
   esac
   return 1
 }
@@ -1825,7 +1813,7 @@ do_config() {
   local repo line key warnings=() warnings_json='[]' out_json w
   local policy policy_src
   local model_value model_src research_value research_src
-  local readonly_value readonly_src stall_value stall_src link_value link_src
+  local stall_value stall_src link_value link_src
   local retention_value retention_src raw_value raw_src
 
   repo="$(repo_conf)"
@@ -1850,7 +1838,6 @@ do_config() {
   # The runtime hands a researcher with no model of its own the worker's, so the
   # report shows that value and where it came from.
   if [ -z "$research_src" ]; then research_value="$model_value"; research_src="$model_src"; fi
-  IFS=$'\x1f' read -r readonly_value readonly_src <<<"$(config_entry "$readonly_key" "$default_readonly_agents")"
   if [ -n "$stall_cli" ]; then stall_value="$stall_cli"; stall_src="flag"; else
     IFS=$'\x1f' read -r stall_value stall_src <<<"$(config_entry "$stall_key" "$default_stall_seconds")"
   fi
@@ -1863,7 +1850,7 @@ do_config() {
       case "$line" in ''|'#'*) continue ;; *=*) ;; *) continue ;; esac
       key="${line%%=*}"
       case "$key" in
-        "$policy_key"|"$model_key"|"$research_model_key"|"$readonly_key"|"$stall_key"|"$link_key") ;;
+        "$policy_key"|"$model_key"|"$research_model_key"|"$stall_key"|"$link_key"|"$retired_readonly_key") ;;
         "$retention_key"|"$raw_retention_key")
           warnings+=("WARNING: $repo: $key is global only; ignored") ;;
         *) warnings+=("WARNING: $repo: unknown key $key; ignored") ;;
@@ -1876,7 +1863,6 @@ do_config() {
     --arg pk "$policy_key" --arg pv "$policy" --arg ps "${policy_src:-default}" \
     --arg mk "$model_key" --arg mv "$model_value" --arg ms "$model_src" \
     --arg rk "$research_model_key" --arg rv "$research_value" --arg rs "$research_src" \
-    --arg ok "$readonly_key" --arg ov "$readonly_value" --arg os "${readonly_src:-default}" \
     --arg sk "$stall_key" --arg sv "$stall_value" --arg ss "${stall_src:-default}" \
     --arg lk "$link_key" --arg lv "$link_value" --arg ls "${link_src:-default}" \
     --arg tk "$retention_key" --arg tv "$retention_value" --arg ts "${retention_src:-default}" \
@@ -1887,7 +1873,6 @@ do_config() {
               source: (if $ms == "" then "unset" else $ms end)},
       ($rk): {value: (if $rs == "" then null else $rv end),
               source: (if $rs == "" then "unset" else $rs end)},
-      ($ok): {value: $ov, source: $os},
       ($sk): {value: $sv, source: $ss},
       ($lk): {value: $lv, source: $ls},
       ($tk): {value: $tv, source: $ts},
